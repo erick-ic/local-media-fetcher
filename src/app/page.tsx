@@ -13,6 +13,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  ScanSearch,
   Settings2,
   Trash2,
   X,
@@ -811,7 +812,7 @@ export default function Home() {
         <section className="mt-8">
           <div className="rounded-[22px] border border-zinc-200/70 bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04),0_12px_32px_-20px_rgba(16,24,40,0.25)]">
             <div className="space-y-2 border-b border-zinc-100 pb-3">
-              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
                 <span className="mr-0.5 text-[10.5px] font-medium text-zinc-400">
                   国际
                 </span>
@@ -869,7 +870,7 @@ export default function Home() {
                   {parsing ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <ArrowDownToLine className="h-3.5 w-3.5" />
+                    <ScanSearch className="h-3.5 w-3.5" />
                   )}
                   {parsing ? "解析中…" : "解析链接"}
                 </button>
@@ -889,7 +890,7 @@ export default function Home() {
         {media && (
           <section className="mt-4 overflow-hidden rounded-[22px] border border-zinc-200/70 bg-white p-3 shadow-[0_1px_2px_rgba(16,24,40,0.04),0_12px_32px_-20px_rgba(16,24,40,0.25)]">
             <div className="flex gap-3.5 p-1">
-              <div className="relative aspect-video w-32 shrink-0 self-start overflow-hidden rounded-xl bg-zinc-100 sm:w-52">
+              <div className="relative aspect-video w-32 shrink-0 self-start overflow-hidden rounded-[11px] bg-zinc-100 sm:w-52">
                 {media.thumbnail ? (
                   // 外链封面使用原生 img，避免 next/image 域名白名单限制
                   // eslint-disable-next-line @next/next/no-img-element
@@ -904,7 +905,7 @@ export default function Home() {
                     <ArrowDownToLine className="h-6 w-6" />
                   </div>
                 )}
-                <span className="absolute bottom-1.5 right-1.5 rounded bg-black/60 px-1 py-0.5 font-mono text-[9px] text-white">
+                <span className="absolute bottom-1.5 right-1.5 rounded-[5.5px] bg-black/60 px-1 py-0.5 font-mono text-[9px] text-white">
                   {media.duration}
                 </span>
               </div>
@@ -1258,20 +1259,20 @@ function PlatformBadge({ platform }: { platform: PlatformRule }) {
       target="_blank"
       rel="noopener noreferrer"
       title={`${hint}（点击打开 ${platform.label}）`}
-      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-zinc-200/70 bg-zinc-50/80 py-[3px] pl-1 pr-2 text-[10.5px] font-medium text-zinc-600 transition-all hover:border-zinc-300 hover:bg-white hover:text-zinc-900 hover:shadow-sm active:scale-[0.98]"
+      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/70 bg-zinc-50/80 py-1 pl-1.5 pr-2.5 text-[10.5px] font-medium text-zinc-600 transition-all hover:border-zinc-300 hover:bg-white hover:text-zinc-900 hover:shadow-sm active:scale-[0.98]"
     >
       <span
         style={{ background: platform.tileBg }}
-        className="flex h-4 w-4 items-center justify-center rounded-[5px] text-[8px] font-semibold leading-none text-white"
+        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] text-[8px] font-semibold leading-none text-white"
       >
         {platform.mark}
       </span>
-      {platform.label}
+      <span>{platform.label}</span>
       {needsCookie && (
-        <>
+        <span className="ml-0.5 inline-flex items-center gap-0.5 text-[9px] text-amber-600">
           <Lock className="h-2.5 w-2.5 text-amber-500" />
-          <span className="text-[9px] text-amber-600">需Cookie</span>
-        </>
+          需Cookie
+        </span>
       )}
     </a>
   );

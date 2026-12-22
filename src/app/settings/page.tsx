@@ -93,7 +93,7 @@ export default function SettingsPage() {
           解析与下载时根据链接域名自动分流，无需手动切换国内 / 国际模式。
         </p>
 
-        <div className="mt-4 flex items-center justify-between gap-4 rounded-2xl border border-zinc-200/80 bg-zinc-50/40 px-4 py-3.5">
+        <div className="mt-4 flex items-center justify-between gap-4 rounded-[11px] border border-zinc-200/80 bg-zinc-50/40 px-4 py-3.5">
           <div className="min-w-0">
             <p className="text-[12.5px] font-medium text-zinc-800">
               国内平台强制直连
@@ -143,7 +143,7 @@ export default function SettingsPage() {
                 key={item.id}
                 type="button"
                 onClick={() => selectTheme(item.id)}
-                className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-3 text-left transition-all ${
+                className={`flex items-center gap-2.5 rounded-[11px] border px-3.5 py-3 text-left transition-all ${
                   active
                     ? "border-zinc-900/80 bg-zinc-50"
                     : "border-zinc-200 bg-white hover:border-zinc-300"
