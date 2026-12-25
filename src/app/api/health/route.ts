@@ -1,7 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { NextResponse } from "next/server";
-import { DOWNLOADS_DIR, TOOL_ENV } from "@/lib/media";
+import {
+  DOWNLOADS_DIR,
+  TOOL_ENV,
+  installCommandForPlatform,
+} from "@/lib/media";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,6 +20,7 @@ async function readVersion(
     const { stdout } = await execFileAsync(command, args, {
       timeout: 8000,
       env: TOOL_ENV,
+      windowsHide: true,
     });
     const firstLine = stdout.trim().split("\n")[0]?.trim();
     return firstLine || null;
@@ -41,6 +46,8 @@ export async function GET() {
       ytdlpVersion,
       ffmpegVersion,
       downloadsDir: DOWNLOADS_DIR,
+      platform: process.platform,
+      installCommand: installCommandForPlatform(),
     },
     { headers: { "Cache-Control": "no-store" } }
   );

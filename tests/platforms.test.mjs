@@ -32,26 +32,32 @@ const types = loadTs("src/lib/extractors/types.ts", {
 const normalizer = loadTs("src/lib/url-normalizer.ts", {
   "@/lib/platforms": platforms,
 });
+const qishui = loadTs("src/lib/extractors/qishui.ts", {
+  "@/lib/media": media,
+  "@/lib/extractors/types": types,
+});
 const extractors = loadTs("src/lib/extractors/index.ts", {
   "@/lib/media": media,
   "@/lib/platforms": platforms,
   "@/lib/url-normalizer": normalizer,
   "@/lib/extractors/types": types,
+  "@/lib/extractors/qishui": qishui,
 });
 
-test("所有已注册平台的配置完整且包含有效图标背景色", () => {
-  assert.ok(platforms.PLATFORM_RULES.length >= 7);
+test("所有已注册平台的配置完整且官方图标文件存在", () => {
+  assert.ok(platforms.PLATFORM_RULES.length >= 10);
   const ids = new Set();
   for (const rule of platforms.PLATFORM_RULES) {
     assert.ok(rule.id && !ids.has(rule.id), `重复或空的平台 ID: ${rule.id}`);
     ids.add(rule.id);
     assert.ok(rule.label, `${rule.id} 缺少 label`);
-    assert.ok(rule.mark, `${rule.id} 缺少 mark`);
     assert.match(
-      rule.tileBg,
-      /^(#[0-9a-fA-F]{3,8}|linear-gradient\(.+\))$/,
-      `${rule.id} 的 tileBg 必须是显式颜色值或渐变，避免 Tailwind 裁剪`
+      rule.icon,
+      /^\/platforms\/[a-z0-9-]+\.(png|svg|webp)$/i,
+      `${rule.id} 的 icon 路径格式无效: ${rule.icon}`
     );
+    const iconFile = path.join(ROOT, "public", rule.icon.replace(/^\//, ""));
+    assert.ok(fs.existsSync(iconFile), `${rule.id} 对应的图标文件不存在: ${rule.icon}`);
     assert.match(
       rule.homeUrl,
       /^https:\/\/.+/,
@@ -249,4 +255,196 @@ test("多来源视频时长解析（数字/字符串/duration_string/分片汇�
     ),
     26
   );
+});
+
+test("国内音乐平台注册、识别与强制直连", async () => {
+  const cases = [
+    {
+      url: "https://music.163.com/song?id=1878123120",
+      id: "netease",
+      label: "网易云音乐",
+      extractorKey: "NetEaseMusic",
+    },
+    {
+      url: "https://y.qq.com/n/ryqq/songDetail/0029Zemv0kR1ur",
+      id: "qqmusic",
+      label: "QQ音乐",
+      extractorKey: "QQMusic",
+    },
+    {
+      url: "https://qishui.douyin.com/s/iXv17hH4/",
+      id: "qishui",
+      label: "汽水音乐",
+      extractorKey: undefined,
+    },
+  ];
+
+  for (const item of cases) {
+    const matched = platforms.matchPlatformByUrl(item.url);
+    assert.equal(matched?.id, item.id, `${item.id} 平台识别失败`);
+    assert.equal(matched?.region, "cn");
+    assert.equal(platforms.detectRegionByUrl(item.url), "cn");
+    if (item.extractorKey) {
+      assert.equal(
+        platforms.resolvePlatformLabel(item.extractorKey, item.url),
+        item.label
+      );
+    }
+  }
+
+  // 国内音乐平台默认强制直连，避免海外代理触发风控
+  const cmd = await extractors.prepareDownloadCommand({
+    url: "https://music.163.com/song?id=1878123120",
+    formatType: "audio:standard",
+    formatArgs: extractors.resolveFormatArgs("audio:standard"),
+    cookie: null,
+    network: { cnDirect: true },
+  });
+  const proxyIdx = cmd.args.indexOf("--proxy");
+  assert.ok(proxyIdx >= 0 && cmd.args[proxyIdx + 1] === "");
+  assert.equal(cmd.args[cmd.args.indexOf("-f") + 1], "standard/ba");
+});
+
+test("纯音频资源只生成音频档位，不再伪造 MP4 画质", () => {
+  // 网易云音乐真实返回的格式形态：vcodec=none、acodec 为空、ext 为大写 MP3
+  const presets = extractors.buildPresets(
+    [
+      {
+        format_id: "standard",
+        ext: "MP3",
+        vcodec: "none",
+        acodec: null,
+        audio_ext: "MP3",
+        abr: 128,
+        tbr: 128,
+        filesize: 481115,
+      },
+    ],
+    122
+  );
+
+  assert.equal(presets.length, 1);
+  assert.equal(presets[0].key, "audio:standard");
+  assert.equal(presets[0].kind, "audio");
+  assert.equal(presets[0].ext, "mp3");
+  assert.equal(presets[0].bitrate, 128);
+  assert.match(presets[0].label, /原始音频 MP3/);
+  assert.equal(presets[0].size, "~0.5 MB");
+
+  // 原始流已是 MP3 时不再提供「转码 MP3」，避免二次有损与同名覆盖
+  assert.ok(!presets.some((item) => item.key === "mp3"));
+  assert.ok(!presets.some((item) => item.label.includes("MP4")));
+});
+
+test("音频档位的 yt-dlp 参数：原始流零转码，MP3 先取音频流", () => {
+  assert.deepEqual(extractors.resolveFormatArgs("audio:standard"), [
+    "-f",
+    "standard/ba",
+  ]);
+  assert.deepEqual(extractors.resolveFormatArgs("audio:lossless"), [
+    "-f",
+    "lossless/ba",
+  ]);
+
+  const mp3Args = extractors.resolveFormatArgs("mp3");
+  assert.deepEqual(mp3Args.slice(0, 2), ["-f", "ba/b"]);
+  assert.ok(mp3Args.includes("-x"));
+  assert.ok(mp3Args.includes("--audio-format"));
+  assert.ok(mp3Args.includes("mp3"));
+
+  assert.equal(extractors.resolveFormatArgs("audio:"), null);
+  assert.equal(extractors.resolveFormatArgs("unknown"), null);
+  assert.equal(extractors.isAudioFormatType("audio:standard"), true);
+  assert.equal(extractors.isAudioFormatType("mp3"), true);
+  assert.equal(extractors.isAudioFormatType("1080p"), false);
+});
+
+test("汽水音乐链接识别、SSR 数据提取与容器推断", () => {
+  assert.equal(
+    qishui.isQishuiUrl("https://qishui.douyin.com/s/iXv17hH4/"),
+    true
+  );
+  assert.equal(qishui.isQishuiUrl("https://music.douyin.com/s/abc"), true);
+  assert.equal(qishui.isQishuiUrl("https://music.163.com/song?id=1"), false);
+
+  const html =
+    '<script>_ROUTER_DATA = {"loaderData":{"track_page":{"audioWithLyricsOption":' +
+    '{"url":"https://cdn.example.com/a.m4a?mime_type=audio_mp4","trackName":"测试歌曲",' +
+    '"artistName":"测试歌手","duration":182.472,"track_id":"7655688045702989870"}}}}</script>';
+
+  const raw = qishui.extractRouterData(html);
+  assert.ok(raw);
+  const parsed = JSON.parse(raw);
+  const option = parsed.loaderData.track_page.audioWithLyricsOption;
+  assert.equal(option.trackName, "测试歌曲");
+  assert.equal(option.artistName, "测试歌手");
+  assert.equal(option.track_id, "7655688045702989870");
+
+  assert.equal(qishui.detectAudioExt(option.url), "m4a");
+  assert.equal(
+    qishui.detectAudioExt("https://cdn.example.com/a.mp3?mime_type=audio_mpeg"),
+    "mp3"
+  );
+  assert.equal(
+    qishui.detectAudioExt("https://cdn.example.com/a.flac?mime_type=audio_flac"),
+    "flac"
+  );
+});
+
+test("下载文件名净化，防止越权写入 Downloads 之外", () => {
+  assert.equal(
+    media.sanitizeFileName("残荷听雨_7655688045702989870"),
+    "残荷听雨_7655688045702989870"
+  );
+  const traversal = media.sanitizeFileName("../../etc/passwd");
+  assert.ok(!traversal.includes("/"), "净化后不得残留路径分隔符");
+  assert.ok(!/^\.+$/.test(traversal), "净化后不得为 . 或 ..");
+  assert.equal(media.sanitizeFileName(".."), "");
+  assert.equal(media.sanitizeFileName("a/b:c*d?e\"f"), "a b c d e f");
+  assert.equal(media.sanitizeFileName("   "), "");
+});
+
+test("Windows 跨平台兼容：环境变量、路径校验、浏览器 Cookie 与安装命令", () => {
+  // Windows 下不得注入 /opt/homebrew/bin 或以冒号覆写 PATH
+  const winEnv = media.buildToolEnv(
+    { Path: "C:\\Windows\\System32;C:\\Tools" },
+    "win32"
+  );
+  assert.equal(winEnv.Path, "C:\\Windows\\System32;C:\\Tools");
+  assert.equal(winEnv.PATH, undefined);
+
+  // macOS 下补齐 Homebrew 路径
+  const macEnv = media.buildToolEnv({ PATH: "/usr/bin" }, "darwin");
+  assert.ok(macEnv.PATH.includes("/opt/homebrew/bin"));
+  assert.ok(macEnv.PATH.includes("/usr/local/bin"));
+
+  // Windows 路径大小写不敏感且防御目录穿越
+  assert.equal(
+    media.isInsideDownloads(
+      "c:\\users\\alice\\downloads\\song.mp3",
+      "C:\\Users\\Alice\\Downloads",
+      "win32"
+    ),
+    true
+  );
+  assert.equal(
+    media.isInsideDownloads(
+      "C:\\Users\\Alice\\Downloads\\..\\Desktop\\secret.txt",
+      "C:\\Users\\Alice\\Downloads",
+      "win32"
+    ),
+    false
+  );
+
+  // 支持 Edge / Firefox Cookie 来源与 winget 安装命令
+  assert.equal(media.normalizeCookieSource("edge"), "edge");
+  assert.equal(media.normalizeCookieSource("firefox"), "firefox");
+  assert.equal(media.normalizeCookieSource("opera"), null);
+  assert.match(media.installCommandForPlatform("win32"), /winget install/);
+
+  // Windows Chrome DPAPI / 锁定数据库错误给出明确指引
+  const dpapiHint = media.cookieErrorHint(
+    "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271"
+  );
+  assert.ok(dpapiHint && dpapiHint.includes("Firefox"));
 });

@@ -7,8 +7,10 @@ import {
   buildProxyArgs,
   errorMessage,
   formatDuration,
+  installCommandForPlatform,
   lastMeaningfulLine,
   platformErrorHint,
+  type CookieBrowser,
 } from "@/lib/media";
 import {
   detectRegionByUrl,
@@ -18,6 +20,11 @@ import {
 } from "@/lib/platforms";
 import { normalizeMediaUrl } from "@/lib/url-normalizer";
 import {
+  buildQishuiPresets,
+  isQishuiUrl,
+  parseQishuiTrack,
+} from "@/lib/extractors/qishui";
+import {
   formatBytes,
   type ParsedMedia,
   type ParsedPreset,
@@ -25,16 +32,34 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+/** 常见纯音频容器扩展名（用于识别 vcodec=none 的音频流） */
+const AUDIO_EXTS = new Set([
+  "mp3",
+  "m4a",
+  "flac",
+  "aac",
+  "ogg",
+  "opus",
+  "wav",
+  "weba",
+  "m4b",
+  "aiff",
+  "ape",
+]);
+
 interface YtDlpFragment {
   duration?: number | null;
 }
 
 interface YtDlpFormat {
   url?: string | null;
+  format_id?: string | null;
   height?: number | null;
   ext?: string | null;
   vcodec?: string | null;
   acodec?: string | null;
+  audio_ext?: string | null;
+  abr?: number | null;
   filesize?: number | null;
   filesize_approx?: number | null;
   tbr?: number | null;
@@ -196,6 +221,7 @@ async function probeRemoteDuration(
       env: buildProbeEnv(region, network),
       timeout: 4000,
       maxBuffer: 1024 * 1024,
+      windowsHide: true,
     });
     return parsePositiveSeconds(stdout.trim());
   } catch {
@@ -244,8 +270,106 @@ function estimateBytes(
   return null;
 }
 
-/** 根据实际可用格式生成画质档位，并估算每个档位的文件大小 */
-function buildPresets(
+/** 码率（kbps）：优先 abr，其次 tbr */
+function audioBitrate(format: YtDlpFormat): number | null {
+  const value = format.abr ?? format.tbr;
+  return typeof value === "number" && value > 0 ? Math.round(value) : null;
+}
+
+/**
+ * 判断是否为纯音频流：
+ * 网易云等平台只给出 vcodec=none 的音频条目（acodec 可能为 null），
+ * 因此不能只看 acodec，否则音乐资源会被误判成「没有音频」而丢失码率与体积。
+ */
+function isAudioOnlyFormat(format: YtDlpFormat): boolean {
+  if (format.vcodec && format.vcodec !== "none") return false;
+  if (format.acodec && format.acodec !== "none") return true;
+  const ext = (format.ext ?? "").toLowerCase();
+  if (AUDIO_EXTS.has(ext)) return true;
+  const audioExt = (format.audio_ext ?? "").toLowerCase();
+  return Boolean(audioExt && audioExt !== "none");
+}
+
+/** 整个资源是否为纯音频（音乐平台） */
+function isAudioOnlyMedia(formats: YtDlpFormat[]): boolean {
+  if (formats.length === 0) return false;
+  const hasVideo = formats.some(
+    (format) =>
+      typeof format.height === "number" &&
+      format.height > 0 &&
+      format.vcodec &&
+      format.vcodec !== "none"
+  );
+  if (hasVideo) return false;
+  return formats.some(isAudioOnlyFormat);
+}
+
+/** 判断画质档位是否为纯音频（无需走 macOS 视频兼容转码链路） */
+export function isAudioFormatType(value: unknown): boolean {
+  if (value === "mp3") return true;
+  return typeof value === "string" && value.startsWith("audio:");
+}
+
+/** 生成 yt-dlp 格式选择器：优先精确 format_id，退化到按扩展名挑选 */
+function buildAudioSelector(format: YtDlpFormat): string {
+  const formatId = format.format_id ?? "";
+  if (/^[A-Za-z0-9._-]+$/.test(formatId)) return formatId;
+  const ext = (format.ext ?? "").toLowerCase();
+  return ext ? `ba[ext=${ext}]` : "ba";
+}
+
+/** 纯音频档位：直接下载平台原始流，不做任何转码（零 CPU 占用、无二次有损） */
+function buildAudioPresets(
+  formats: YtDlpFormat[],
+  duration: number | null
+): ParsedPreset[] {
+  const seen = new Set<string>();
+  const presets: ParsedPreset[] = [];
+
+  const ranked = [...formats].sort((a, b) => {
+    const bitrateDiff = (audioBitrate(b) ?? 0) - (audioBitrate(a) ?? 0);
+    if (bitrateDiff !== 0) return bitrateDiff;
+    return (
+      (b.filesize ?? b.filesize_approx ?? 0) -
+      (a.filesize ?? a.filesize_approx ?? 0)
+    );
+  });
+
+  for (const format of ranked) {
+    const ext = (format.ext ?? "").toLowerCase() || "audio";
+    const bitrate = audioBitrate(format);
+    const dedupeKey = `${ext}:${bitrate ?? 0}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    presets.push({
+      key: `audio:${buildAudioSelector(format)}`,
+      label: `原始音频 ${ext.toUpperCase()}${bitrate ? ` · ${bitrate}k` : ""}`,
+      size: formatBytes(estimateBytes(format, duration)),
+      available: true,
+      ext,
+      bitrate,
+      kind: "audio",
+    });
+  }
+
+  return presets;
+}
+
+/** 最佳音频流体积（用于视频档位估算总大小） */
+function audioBytesOf(formats: YtDlpFormat[]): number | null {
+  const best = [...formats].sort(
+    (a, b) => (audioBitrate(b) ?? 0) - (audioBitrate(a) ?? 0)
+  )[0];
+  if (!best) return null;
+  return best.filesize ?? best.filesize_approx ?? null;
+}
+
+/**
+ * 根据实际可用格式生成画质 / 音质档位，并估算每个档位的文件大小。
+ * 纯音频资源（音乐平台）不再伪造「最佳画质 MP4」，只给出真实可用的音频档位。
+ */
+export function buildPresets(
   formats: YtDlpFormat[],
   duration: number | null
 ): ParsedPreset[] {
@@ -256,17 +380,38 @@ function buildPresets(
       format.vcodec &&
       format.vcodec !== "none"
   );
-  const audioFormats = formats.filter(
-    (format) =>
-      format.acodec &&
-      format.acodec !== "none" &&
-      (!format.vcodec || format.vcodec === "none")
-  );
+  const audioFormats = formats.filter(isAudioOnlyFormat);
+  const audioPresets = buildAudioPresets(audioFormats, duration);
 
-  const bestAudio = [...audioFormats].sort(
-    (a, b) => (b.tbr ?? 0) - (a.tbr ?? 0)
-  )[0];
-  const audioBytes = estimateBytes(bestAudio, duration);
+  // 纯音频资源：只提供音频档位
+  if (videoFormats.length === 0) {
+    if (audioPresets.length === 0) {
+      return [
+        {
+          key: "best",
+          label: "最佳画质 MP4",
+          size: null,
+          available: true,
+          kind: "video",
+        },
+      ];
+    }
+
+    // 原始流已经是 MP3 时无需再转码，避免无意义的二次有损
+    if (audioPresets[0].ext !== "mp3") {
+      audioPresets.push({
+        key: "mp3",
+        label: "转码 MP3",
+        size: null,
+        available: true,
+        ext: "mp3",
+        bitrate: null,
+        kind: "audio",
+      });
+    }
+
+    return audioPresets;
+  }
 
   // 取最高 6 档，避免不同平台格式过多导致选项爆炸
   const heights = Array.from(
@@ -285,7 +430,7 @@ function buildPresets(
     const totalBytes =
       videoBytes === null
         ? null
-        : videoBytes + (hasAudio ? 0 : (audioBytes ?? 0));
+        : videoBytes + (hasAudio ? 0 : (audioBytesOf(audioFormats) ?? 0));
 
     return {
       key: `${height}p`,
@@ -293,6 +438,7 @@ function buildPresets(
       height,
       size: formatBytes(totalBytes),
       available: true,
+      kind: "video",
     };
   });
 
@@ -305,18 +451,42 @@ function buildPresets(
       label: "最佳画质 MP4",
       size: formatBytes(estimateBytes(fallback, duration)),
       available: true,
+      kind: "video",
     });
   }
 
-  presets.push({
-    key: "mp3",
-    label: "仅音频 MP3",
-    size: formatBytes(audioBytes),
-    available: true,
-  });
+  // 「原始音频」档位：只下载音频流，不再先下整段视频再抽音轨
+  const nativeAudio = audioPresets[0];
+  const bestAudioFormat = [...audioFormats].sort(
+    (a, b) => (audioBitrate(b) ?? 0) - (audioBitrate(a) ?? 0)
+  )[0];
+  if (nativeAudio) {
+    presets.push({
+      ...nativeAudio,
+      label: `仅音频 ${(nativeAudio.ext ?? "").toUpperCase()}`,
+    });
+  }
+
+  /**
+   * 仅当源文件不会是 MP3 时才提供「仅音频 MP3」转码档位：
+   * 源本身是 .MP3 时，yt-dlp 的 ExtractAudio 会把目标写成同名 .mp3，
+   * 在 macOS 大小写不敏感的 APFS 上等同于源文件，转码后会被 yt-dlp 自己删除。
+   */
+  if (!nativeAudio || nativeAudio.ext !== "mp3") {
+    presets.push({
+      key: "mp3",
+      label: "仅音频 MP3",
+      size: formatBytes(estimateBytes(bestAudioFormat, duration)),
+      available: true,
+      ext: "mp3",
+      bitrate: null,
+      kind: "audio",
+    });
+  }
 
   return presets;
 }
+
 
 /**
  * 画质选择参数：
@@ -324,7 +494,18 @@ function buildPresets(
  */
 export function resolveFormatArgs(value: unknown): string[] | null {
   if (value === "mp3") {
-    return ["-x", "--audio-format", "mp3", "--audio-quality", "0"];
+    /**
+     * 只取音频流再转码：相比旧版「先按 best 下整段视频再抽音轨」，
+     * 下载体积与磁盘写入可下降一个数量级，转码耗时也随之大幅缩短。
+     */
+    return ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"];
+  }
+  if (typeof value === "string" && value.startsWith("audio:")) {
+    // 原始音频流：完全不做转码，直接落盘平台原始容器（零 CPU、零二次有损）
+    const selector = value.slice("audio:".length).trim();
+    if (selector) {
+      return ["-f", `${selector}/ba`];
+    }
   }
   if (value === "best") {
     return [
@@ -358,11 +539,29 @@ const DEFAULT_OUTPUT_TEMPLATE = path.join(
   "%(title).80s_%(id)s.%(ext)s"
 );
 
+/**
+ * 转码暂存目录：需要 ExtractAudio 的档位先落在这里。
+ *
+ * yt-dlp 的 ExtractAudio 会把「源文件」改名为目标容器后删除源文件；
+ * 若源文件路径与 ~/Downloads 中已有文件重名（例如先下载了原始音频 M4A，
+ * 再下载转码 MP3），就会被误删。这里用独立暂存目录隔开，最终再搬回 Downloads。
+ */
+export const STAGING_DIR = path.join(DOWNLOADS_DIR, ".lmf-staging");
+
+/** 按档位选择输出模板：转码走暂存目录，原生流直落 Downloads */
+export function buildOutputTemplate(formatType: string): string {
+  if (formatType === "mp3") {
+    return path.join(STAGING_DIR, "%(title).80s_%(id)s.%(ext)s");
+  }
+  return DEFAULT_OUTPUT_TEMPLATE;
+}
+
 async function runYtDlpJson(args: string[]): Promise<string> {
   const result = await execFileAsync("yt-dlp", args, {
     env: TOOL_ENV,
     timeout: 90_000,
     maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
   });
   return result.stdout;
 }
@@ -370,10 +569,35 @@ async function runYtDlpJson(args: string[]): Promise<string> {
 /** 统一解析入口：短链规范化 → yt-dlp 平台增强通道 */
 export async function parseMediaLink(options: {
   url: string;
-  cookie: "chrome" | "safari" | null;
+  cookie: CookieBrowser | null;
   network: NetworkSettings;
 }): Promise<ParsedMedia> {
   const { url, cookie, network } = options;
+
+  // 汽水音乐：yt-dlp 尚无对应 extractor，改走专用解析器 + CDN 直链下载
+  if (isQishuiUrl(url.trim())) {
+    const track = await parseQishuiTrack(url.trim());
+    return {
+      id: track.id,
+      title: track.title,
+      thumbnail: track.cover,
+      duration: formatDuration(track.durationSeconds),
+      durationSeconds: track.durationSeconds,
+      extractor: "汽水音乐",
+      platformId: "qishui",
+      region: "cn",
+      uploader: track.artist,
+      webpageUrl: url.trim(),
+      normalizedUrl: url.trim(),
+      presets: buildQishuiPresets(track),
+      audioOnly: true,
+      directDownload: track.directDownload,
+      hint: track.previewOnly
+        ? "该歌曲受版权限制，实际下载到的可能仅为试听片段"
+        : null,
+    };
+  }
+
   const normalized = await normalizeMediaUrl(url);
   const { platform, normalizedUrl } = normalized;
   const region = platform?.region ?? detectRegionByUrl(normalizedUrl);
@@ -474,6 +698,8 @@ export async function parseMediaLink(options: {
     webpageUrl: primary.webpage_url || info.webpage_url || normalizedUrl,
     normalizedUrl,
     presets: buildPresets(formats, durationSeconds),
+    audioOnly: isAudioOnlyMedia(formats),
+    directDownload: null,
     hint,
   };
 }
@@ -485,7 +711,7 @@ function formatYtDlpParseError(
 ): ParseRouteError {
   if ((error as { code?: unknown }).code === "ENOENT") {
     return new ParseRouteError(
-      "系统未检测到 yt-dlp，请先执行 brew install yt-dlp ffmpeg",
+      `系统未检测到 yt-dlp，请先执行 ${installCommandForPlatform()}`,
       503
     );
   }
@@ -511,10 +737,10 @@ export async function prepareDownloadCommand(options: {
   url: string;
   formatType: string;
   formatArgs: string[];
-  cookie: "chrome" | "safari" | null;
+  cookie: CookieBrowser | null;
   network: NetworkSettings;
 }): Promise<PreparedDownloadCommand> {
-  const { url, formatArgs, cookie, network } = options;
+  const { url, formatType, formatArgs, cookie, network } = options;
   const normalized = await normalizeMediaUrl(url);
   const { platform, normalizedUrl } = normalized;
   const region = platform?.region ?? detectRegionByUrl(normalizedUrl);
@@ -533,7 +759,7 @@ export async function prepareDownloadCommand(options: {
   if (cookie) {
     args.push("--cookies-from-browser", cookie);
   }
-  args.push("-o", DEFAULT_OUTPUT_TEMPLATE, normalizedUrl);
+  args.push("-o", buildOutputTemplate(formatType), normalizedUrl);
 
   return { args, platformId: platform?.id };
 }

@@ -36,7 +36,7 @@ import {
   type PlatformRule,
 } from "@/lib/platforms";
 
-type CookieSource = "none" | "chrome" | "safari";
+type CookieSource = "none" | "chrome" | "edge" | "firefox" | "safari";
 type TaskStatus = "downloading" | "merging" | "done" | "error" | "canceled";
 
 interface Preset {
@@ -45,6 +45,16 @@ interface Preset {
   height?: number | null;
   size?: string | null;
   available: boolean;
+  ext?: string | null;
+  bitrate?: number | null;
+  kind?: "video" | "audio";
+}
+
+/** 解析器直出的音频直链（汽水音乐等） */
+interface DirectDownload {
+  url: string;
+  filename: string;
+  ext: string;
 }
 
 interface MediaInfo {
@@ -61,6 +71,8 @@ interface MediaInfo {
   uploader: string | null;
   webpageUrl: string;
   presets: Preset[];
+  audioOnly?: boolean;
+  directDownload?: DirectDownload | null;
   hint?: string | null;
 }
 
@@ -79,6 +91,7 @@ interface DownloadTask {
   filePath?: string;
   missing?: boolean;
   error?: string;
+  direct?: DirectDownload | null;
 }
 
 interface DownloadJob {
@@ -88,6 +101,7 @@ interface DownloadJob {
   formatLabel: string;
   title: string;
   thumbnail: string | null;
+  direct?: DirectDownload | null;
 }
 
 const TASKS_STORAGE_KEY = "lmf-tasks";
@@ -130,6 +144,8 @@ interface HealthState {
   ytdlpVersion?: string | null;
   ffmpegVersion?: string | null;
   downloadsDir?: string;
+  platform?: string;
+  installCommand?: string;
 }
 
 const DEFAULT_PRESETS: Preset[] = [
@@ -138,10 +154,17 @@ const DEFAULT_PRESETS: Preset[] = [
   { key: "mp3", label: "仅音频 MP3", size: null, available: true },
 ];
 
-const COOKIE_OPTIONS: { value: CookieSource; label: string }[] = [
+const MAC_COOKIE_OPTIONS: { value: CookieSource; label: string }[] = [
   { value: "none", label: "关闭" },
   { value: "chrome", label: "Chrome" },
   { value: "safari", label: "Safari" },
+];
+
+const WIN_COOKIE_OPTIONS: { value: CookieSource; label: string }[] = [
+  { value: "none", label: "关闭" },
+  { value: "edge", label: "Edge" },
+  { value: "chrome", label: "Chrome" },
+  { value: "firefox", label: "Firefox" },
 ];
 
 const GLOBAL_PLATFORMS = PLATFORM_RULES.filter(
@@ -247,7 +270,13 @@ export default function Home() {
   useEffect(() => {
     try {
       const saved = localStorage.getItem(COOKIE_STORAGE_KEY);
-      if (saved === "chrome" || saved === "safari" || saved === "none") {
+      if (
+        saved === "chrome" ||
+        saved === "edge" ||
+        saved === "firefox" ||
+        saved === "safari" ||
+        saved === "none"
+      ) {
         setCookie(saved);
       }
     } catch {
@@ -464,7 +493,8 @@ export default function Home() {
   };
 
   const runDownload = async (job: DownloadJob) => {
-    const { sourceKey, url, format, formatLabel, title, thumbnail } = job;
+    const { sourceKey, url, format, formatLabel, title, thumbnail, direct } =
+      job;
     const lockKey = `${sourceKey}:${format}`;
     const duplicate = tasks.find(
       (task) =>
@@ -497,6 +527,7 @@ export default function Home() {
         progress: 0,
         speed: "",
         eta: "",
+        direct: direct ?? null,
       },
       ...previous,
     ]);
@@ -510,6 +541,7 @@ export default function Home() {
           formatType: format,
           browserCookie: cookie === "none" ? undefined : cookie,
           network,
+          direct: direct ?? undefined,
         }),
         signal: controller.signal,
       });
@@ -573,6 +605,7 @@ export default function Home() {
         media.presets.find((preset) => preset.key === format)?.label ?? format,
       title: media.title,
       thumbnail: media.thumbnail,
+      direct: media.directDownload ?? null,
     });
   };
 
@@ -586,6 +619,7 @@ export default function Home() {
       formatLabel: task.formatLabel,
       title: task.title,
       thumbnail: task.thumbnail,
+      direct: task.direct ?? null,
     });
   };
 
@@ -643,9 +677,25 @@ export default function Home() {
     }
   };
 
-  const copyBrewCommand = async () => {
+  const isWindows = health?.platform === "win32";
+  const fileManagerName = isWindows ? "资源管理器" : "Finder";
+  const downloadsLabel = isWindows ? "Downloads" : "~/Downloads";
+  const installCommand =
+    health?.installCommand ||
+    (isWindows
+      ? "winget install yt-dlp.yt-dlp Gyan.FFmpeg"
+      : "brew install yt-dlp ffmpeg");
+  const cookieOptions = isWindows ? WIN_COOKIE_OPTIONS : MAC_COOKIE_OPTIONS;
+
+  useEffect(() => {
+    if (isWindows && cookie === "safari") {
+      setCookie("none");
+    }
+  }, [isWindows, cookie]);
+
+  const copyInstallCommand = async () => {
     try {
-      await navigator.clipboard.writeText("brew install yt-dlp ffmpeg");
+      await navigator.clipboard.writeText(installCommand);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
@@ -681,6 +731,7 @@ export default function Home() {
     <TaskRow
       key={task.id}
       task={task}
+      fileManagerName={fileManagerName}
       onCancel={cancelTask}
       onRetry={retryTask}
       onDelete={deleteTask}
@@ -720,7 +771,7 @@ export default function Home() {
               aria-label="浏览器 Cookie 接力"
               className="flex items-center rounded-full bg-zinc-200/60 p-0.5"
             >
-              {COOKIE_OPTIONS.map((option) => (
+              {cookieOptions.map((option) => (
                 <button
                   key={option.value}
                   type="button"
@@ -749,10 +800,10 @@ export default function Home() {
         {/* Hero */}
         <section className="mt-12 text-center sm:mt-16">
           <h1 className="mx-auto max-w-xl text-[30px] font-semibold leading-[1.12] tracking-[-0.025em] text-zinc-900 sm:text-[44px]">
-            把视频，收进 Downloads。
+            把喜欢，收进 Downloads。
           </h1>
-          <p className="mx-auto mt-3.5 max-w-md text-[13.5px] leading-6 text-zinc-500 sm:text-[15px]">
-            粘贴链接，选择画质，即可开始下载。
+          <p className="mx-auto mt-3.5 max-w-lg text-[13.5px] leading-6 text-zinc-500 sm:text-[15px]">
+            粘贴视频或音乐链接，选择画质或音质，即可开始下载。
           </p>
           <div className="mt-4 flex items-center justify-center gap-1.5 font-mono text-[9.5px] tracking-[0.08em] text-zinc-400">
             <span className="rounded-full border border-zinc-200/70 bg-white/60 px-2 py-0.5">
@@ -777,11 +828,11 @@ export default function Home() {
                 </p>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <code className="rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-amber-900">
-                    brew install yt-dlp ffmpeg
+                    {installCommand}
                   </code>
                   <button
                     type="button"
-                    onClick={() => void copyBrewCommand()}
+                    onClick={() => void copyInstallCommand()}
                     className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-100/60"
                   >
                     {copied ? (
@@ -811,22 +862,19 @@ export default function Home() {
         {/* 链接输入 */}
         <section className="mt-8">
           <div className="rounded-[22px] border border-zinc-200/70 bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04),0_12px_32px_-20px_rgba(16,24,40,0.25)]">
-            <div className="space-y-2 border-b border-zinc-100 pb-3">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
-                <span className="mr-0.5 text-[10.5px] font-medium text-zinc-400">
-                  国际
-                </span>
-                {GLOBAL_PLATFORMS.map((platform) => (
-                  <PlatformBadge key={platform.id} platform={platform} />
-                ))}
-                <span className="mx-1 hidden h-3 w-px bg-zinc-200 sm:inline-block" />
-                <span className="mr-0.5 text-[10.5px] font-medium text-zinc-400">
-                  国内
-                </span>
-                {CN_PLATFORMS.map((platform) => (
-                  <PlatformBadge key={platform.id} platform={platform} />
-                ))}
-              </div>
+            <div className="space-y-2 border-b border-zinc-100 pb-3.5">
+              <PlatformMarqueeRow
+                label="国际"
+                tone="neutral"
+                direction="left"
+                platforms={GLOBAL_PLATFORMS}
+              />
+              <PlatformMarqueeRow
+                label="国内"
+                tone="emerald"
+                direction="right"
+                platforms={CN_PLATFORMS}
+              />
             </div>
 
             <div className="relative mt-3">
@@ -841,7 +889,7 @@ export default function Home() {
                     void handleParse();
                   }
                 }}
-                placeholder="粘贴视频链接，混有分享文案也可以"
+                placeholder="粘贴视频或音乐链接，混有分享文案也可以"
                 spellCheck={false}
                 className="h-[52px] w-full rounded-2xl border border-transparent bg-zinc-100/70 pl-11 pr-4 font-mono text-[12.5px] text-zinc-800 outline-none transition-all placeholder:font-sans placeholder:text-[13px] placeholder:text-zinc-400 focus:border-brand/30 focus:bg-white focus:ring-4 focus:ring-brand/5"
               />
@@ -938,7 +986,9 @@ export default function Home() {
             )}
 
             <div className="mt-3 px-1 pb-0.5">
-              <p className="text-[10.5px] font-medium text-zinc-400">选择画质</p>
+              <p className="text-[10.5px] font-medium text-zinc-400">
+                {media.audioOnly ? "选择音质" : "选择画质"}
+              </p>
               <div className="mt-1.5 flex flex-col gap-2 sm:flex-row sm:items-end">
                 <div className="flex flex-1 flex-wrap gap-1.5">
                   {(media.presets.length ? media.presets : DEFAULT_PRESETS).map(
@@ -1025,11 +1075,11 @@ export default function Home() {
             <button
               type="button"
               onClick={() => void openInFinder()}
-              title="在 Finder 中打开 ~/Downloads"
+              title={`在 ${fileManagerName} 中打开 ${health?.downloadsDir || downloadsLabel}`}
               className="inline-flex items-center gap-1 rounded-full px-2 py-1 font-mono text-[10px] text-zinc-400 transition-colors hover:bg-white hover:text-zinc-600"
             >
               <FolderOpen className="h-3 w-3" />
-              ~/Downloads
+              {downloadsLabel}
             </button>
           </div>
 
@@ -1083,12 +1133,14 @@ export default function Home() {
 
 function TaskRow({
   task,
+  fileManagerName,
   onCancel,
   onRetry,
   onDelete,
   onOpen,
 }: {
   task: DownloadTask;
+  fileManagerName: string;
   onCancel: (taskId: string) => void;
   onRetry: (task: DownloadTask) => void;
   onDelete: (taskId: string) => void;
@@ -1219,12 +1271,14 @@ function TaskRow({
                 disabled={task.missing}
                 onClick={() => onOpen(task.id, task.filePath)}
                 title={
-                  task.missing ? "文件可能已被删除或移动" : "在 Finder 中显示"
+                  task.missing
+                    ? "文件可能已被删除或移动"
+                    : `在 ${fileManagerName} 中显示`
                 }
                 className="inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-white px-2 py-1 text-[10px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:hover:border-zinc-200 disabled:hover:bg-white"
               >
                 <FolderOpen className="h-3 w-3" />
-                {task.missing ? "文件不存在" : "在 Finder 中显示"}
+                {task.missing ? "文件不存在" : `在 ${fileManagerName} 中显示`}
               </button>
             )}
             {!active && (
@@ -1245,7 +1299,72 @@ function TaskRow({
   );
 }
 
-function PlatformBadge({ platform }: { platform: PlatformRule }) {
+function PlatformMarqueeRow({
+  label,
+  tone,
+  direction,
+  platforms,
+}: {
+  label: string;
+  tone: "neutral" | "emerald";
+  direction: "left" | "right";
+  platforms: PlatformRule[];
+}) {
+  // 每个半轨重复 2 组（共 10 枚胶囊），确保宽屏下也超过视口宽度，实现 -50% 无缝衔接
+  const renderHalfTrack = (hidden: boolean) => (
+    <div
+      aria-hidden={hidden || undefined}
+      className="flex shrink-0 items-center gap-2.5 pr-2.5"
+    >
+      {[0, 1].map((dup) =>
+        platforms.map((platform) => (
+          <PlatformBadge
+            key={`${hidden ? "clone" : "main"}-${dup}-${platform.id}`}
+            platform={platform}
+            tabIndex={hidden ? -1 : undefined}
+          />
+        ))
+      )}
+    </div>
+  );
+
+  return (
+    <div className="marquee-lane flex items-center gap-2.5">
+      <span
+        className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-medium ${
+          tone === "emerald"
+            ? "border-emerald-200/70 bg-emerald-50/70 text-emerald-700"
+            : "border-zinc-200/80 bg-zinc-100/70 text-zinc-500"
+        }`}
+      >
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${
+            tone === "emerald" ? "bg-emerald-500" : "bg-zinc-400"
+          }`}
+        />
+        {label}
+      </span>
+      <div className="marquee-mask relative min-w-0 flex-1 overflow-hidden py-0.5">
+        <div
+          className={`flex w-max ${
+            direction === "left" ? "marquee-track-left" : "marquee-track-right"
+          }`}
+        >
+          {renderHalfTrack(false)}
+          {renderHalfTrack(true)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PlatformBadge({
+  platform,
+  tabIndex,
+}: {
+  platform: PlatformRule;
+  tabIndex?: number;
+}) {
   const needsCookie = platform.cookiePolicy === "required";
   const hint =
     platform.cookieHint ||
@@ -1258,14 +1377,25 @@ function PlatformBadge({ platform }: { platform: PlatformRule }) {
       href={platform.homeUrl}
       target="_blank"
       rel="noopener noreferrer"
+      tabIndex={tabIndex}
       title={`${hint}（点击打开 ${platform.label}）`}
-      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200/70 bg-zinc-50/80 py-1 pl-1.5 pr-2.5 text-[10.5px] font-medium text-zinc-600 transition-all hover:border-zinc-300 hover:bg-white hover:text-zinc-900 hover:shadow-sm active:scale-[0.98]"
+      className="inline-flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-full border border-zinc-200/70 bg-zinc-50/80 py-1.5 pl-2 pr-3 text-[11px] font-medium text-zinc-600 transition-all hover:border-zinc-300 hover:bg-white hover:text-zinc-900 hover:shadow-sm active:scale-[0.98]"
     >
-      <span
-        style={{ background: platform.tileBg }}
-        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] text-[8px] font-semibold leading-none text-white"
-      >
-        {platform.mark}
+      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center overflow-hidden rounded-[5px] bg-white ring-1 ring-black/[0.06]">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={platform.icon}
+          alt=""
+          width={18}
+          height={18}
+          className={`h-full w-full ${
+            platform.id === "bilibili"
+              ? "object-contain p-[1.5px]"
+              : platform.id === "netease"
+                ? "scale-[1.14] object-cover"
+                : "object-cover"
+          }`}
+        />
       </span>
       <span>{platform.label}</span>
       {needsCookie && (

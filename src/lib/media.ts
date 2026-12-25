@@ -6,22 +6,56 @@ import {
   type PlatformRegion,
 } from "@/lib/platforms";
 
-/** 下载落盘目录：当前 macOS 用户的 ~/Downloads */
+export type CookieBrowser = "chrome" | "edge" | "firefox" | "safari";
+
+/** 下载落盘目录：当前用户的 Downloads 目录（macOS / Windows / Linux 通用） */
 export const DOWNLOADS_DIR = path.join(os.homedir(), "Downloads");
 
-/** 补齐 Homebrew 常见安装路径，避免启动环境缺少 PATH 时找不到 CLI */
-export const TOOL_ENV: NodeJS.ProcessEnv = {
-  ...process.env,
-  PATH: [process.env.PATH, "/opt/homebrew/bin", "/usr/local/bin"]
-    .filter(Boolean)
-    .join(":"),
-};
+/**
+ * 构建子进程环境变量：
+ * - Windows 保持原有环境变量与 `;` 分隔符，避免破坏 `Path` 导致找不到 yt-dlp / ffmpeg
+ * - macOS / Linux 补齐 Homebrew 常见安装路径
+ */
+export function buildToolEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): NodeJS.ProcessEnv {
+  if (platform === "win32") {
+    return { ...baseEnv };
+  }
+  const existing = (baseEnv.PATH ?? "").split(":").filter(Boolean);
+  for (const dir of ["/opt/homebrew/bin", "/usr/local/bin"]) {
+    if (!existing.includes(dir)) existing.push(dir);
+  }
+  return {
+    ...baseEnv,
+    PATH: existing.join(":"),
+  };
+}
+
+export const TOOL_ENV: NodeJS.ProcessEnv = buildToolEnv();
+
+/** 按操作系统返回 yt-dlp + ffmpeg 推荐安装命令 */
+export function installCommandForPlatform(
+  platform: NodeJS.Platform = process.platform
+): string {
+  if (platform === "win32") {
+    return "winget install yt-dlp.yt-dlp Gyan.FFmpeg";
+  }
+  if (platform === "darwin") {
+    return "brew install yt-dlp ffmpeg";
+  }
+  return "pip install -U yt-dlp && sudo apt install ffmpeg";
+}
 
 /** 仅允许受支持的浏览器 Cookie 接力来源 */
-export function normalizeCookieSource(
-  value: unknown
-): "chrome" | "safari" | null {
-  return value === "chrome" || value === "safari" ? value : null;
+export function normalizeCookieSource(value: unknown): CookieBrowser | null {
+  return value === "chrome" ||
+    value === "edge" ||
+    value === "firefox" ||
+    value === "safari"
+    ? value
+    : null;
 }
 
 /** 严格校验 http/https 链接，避免把任意字符串交给子进程 */
@@ -34,12 +68,42 @@ export function isHttpUrl(value: string): boolean {
   }
 }
 
-/** 判断路径是否位于 ~/Downloads 内，防止越权打开任意目录 */
-export function isInsideDownloads(target: string): boolean {
-  const resolved = path.resolve(target);
-  return (
-    resolved === DOWNLOADS_DIR || resolved.startsWith(DOWNLOADS_DIR + path.sep)
-  );
+/** 判断路径是否位于 Downloads 内，防止越权打开任意目录（兼容 Windows 大小写不敏感路径） */
+export function isInsideDownloads(
+  target: string,
+  downloadsDir: string = DOWNLOADS_DIR,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  const pathApi = platform === "win32" ? path.win32 : path;
+  const resolved = pathApi.resolve(target);
+  const base = pathApi.resolve(downloadsDir);
+  if (platform === "win32") {
+    const lowerResolved = resolved.toLowerCase();
+    const lowerBase = base.toLowerCase();
+    return (
+      lowerResolved === lowerBase ||
+      lowerResolved.startsWith(lowerBase + pathApi.sep)
+    );
+  }
+  return resolved === base || resolved.startsWith(base + pathApi.sep);
+}
+
+/** 文件名净化：去掉路径分隔符与控制字符，避免越权写入 Downloads 之外的位置 */
+export function sanitizeFileName(name: string): string {
+  const cleaned = Array.from(name)
+    .filter((char) => {
+      const code = char.codePointAt(0) ?? 0;
+      return code >= 32 && code !== 127;
+    })
+    .join("")
+    .replace(/[/\\:*?"<>|]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    // 去掉前导点，避免生成 "." / ".." 之类的特殊文件名
+    .replace(/^\.+/, "")
+    .trim();
+  if (!cleaned || /^\.+$/.test(cleaned)) return "";
+  return cleaned.slice(0, 120);
 }
 
 /** 秒数格式化为 0:00 / 0:00:00 */
@@ -86,6 +150,10 @@ export function cookieErrorHint(detail: string): string | null {
     return `无法访问 Safari Cookie 数据库：这在 macOS 上通常是运行 npm run dev 的终端 / IDE 未开启「完全磁盘访问权限」导致的（系统会隐藏 Safari Cookie 文件）。请前往「系统设置 → 隐私与安全性 → 完全磁盘访问权限」勾选对应终端 / IDE，完全退出（Cmd+Q）并重启服务后再试。`;
   }
 
+  if (/could not copy chrome cookie database|failed to decrypt with dpapi/i.test(detail)) {
+    return `无法读取 Windows 浏览器 Cookie：新版 Chrome / Edge 运行时会锁定或加密 Cookie 数据库，请完全关闭浏览器后重试，或改用 Firefox 登录该平台后在右上角切换为 Firefox。（${detail}）`;
+  }
+
   if (/could not find .*cookies database|cookies database.*not found/i.test(detail)) {
     return `未找到所选浏览器的 Cookie 数据库：若你实际使用的是 Edge / Brave / Arc / Firefox / Chrome 测试版，或登录在其他浏览器中，选当前选项会读不到对应目录。（${detail}）`;
   }
@@ -102,8 +170,17 @@ export function authErrorHint(
     /empty media response|login required|login needed|requires authentication|use --cookies|--cookies-from-browser|sign in to confirm|not logged in|private (?:video|account|post)|http error 401|http error 403/i;
   if (!authPattern.test(detail)) return null;
 
+  const upgradeTip =
+    process.platform === "win32"
+      ? "winget upgrade yt-dlp.yt-dlp 或 yt-dlp -U"
+      : "brew upgrade yt-dlp";
+
   if (cookieEnabled) {
-    return "平台仍拒绝访问：请确认浏览器中已登录对应账号；若 Chrome 正在后台运行，请完全退出后重试。必要时执行 brew upgrade yt-dlp 更新解析器。";
+    return `平台仍拒绝访问：请确认浏览器中已登录对应账号；若浏览器正在后台运行，请完全退出后重试。必要时执行 ${upgradeTip} 更新解析器。`;
+  }
+
+  if (process.platform === "win32") {
+    return "该内容需要登录态：请在右上角「Cookies」中选择已登录该平台的 Edge、Chrome 或 Firefox 后重试（新版 Chrome 若提示解密失败建议改用 Firefox）。";
   }
 
   return "该内容需要登录态：请在右上角「浏览器 Cookies」中选择 Chrome 或 Safari，并确保浏览器已登录该平台后重试（Safari 需为终端或 Trae 开启「完全磁盘访问权限」）。";
@@ -145,6 +222,18 @@ export function platformErrorHint(
   if (platformId === "xiaohongshu") {
     if (/404|not found|xsec_token|unable to extract|login|forbidden/i.test(detail)) {
       return "小红书解析受限：请从 App 复制包含完整参数的最新分享链接（含 xhslink.com 或 xsec_token），并在右上角开启已登录小红书的浏览器 Cookie 后重试。";
+    }
+  }
+
+  if (platformId === "netease") {
+    if (/registered users|login|cookie|vip|unavailable|quality|need/i.test(detail)) {
+      return "网易云音乐该曲目需要登录态或更高音质权限：请在右上角开启已登录网易云音乐的浏览器 Cookie 后重试。";
+    }
+  }
+
+  if (platformId === "qqmusic") {
+    if (/registered users|login|cookie|unavailable|vip|only available/i.test(detail)) {
+      return "QQ音乐单曲需要登录态：请在右上角「浏览器 Cookies」中选择已登录 QQ音乐的 Chrome 或 Safari 后重试（Safari 需为终端开启完全磁盘访问权限）。";
     }
   }
 

@@ -5,8 +5,7 @@ export interface PlatformRule {
   id: string;
   label: string;
   extractorLabel?: string;
-  mark: string;
-  tileBg: string;
+  icon: string;
   homeUrl: string;
   region: PlatformRegion;
   cookiePolicy: CookiePolicy;
@@ -23,8 +22,7 @@ export const PLATFORM_RULES: PlatformRule[] = [
   {
     id: "youtube",
     label: "YouTube",
-    mark: "▶",
-    tileBg: "#ff0033",
+    icon: "/platforms/youtube.png",
     homeUrl: "https://www.youtube.com",
     region: "global",
     cookiePolicy: "none",
@@ -35,8 +33,7 @@ export const PLATFORM_RULES: PlatformRule[] = [
   {
     id: "tiktok",
     label: "TikTok",
-    mark: "♪",
-    tileBg: "#18181b",
+    icon: "/platforms/tiktok.png",
     homeUrl: "https://www.tiktok.com",
     region: "global",
     cookiePolicy: "none",
@@ -48,8 +45,7 @@ export const PLATFORM_RULES: PlatformRule[] = [
     id: "x",
     label: "X",
     extractorLabel: "X / Twitter",
-    mark: "X",
-    tileBg: "#18181b",
+    icon: "/platforms/x.png",
     homeUrl: "https://x.com",
     region: "global",
     cookiePolicy: "none",
@@ -60,8 +56,7 @@ export const PLATFORM_RULES: PlatformRule[] = [
   {
     id: "facebook",
     label: "Facebook",
-    mark: "f",
-    tileBg: "#1877f2",
+    icon: "/platforms/facebook.png",
     homeUrl: "https://www.facebook.com",
     region: "global",
     cookiePolicy: "none",
@@ -72,8 +67,7 @@ export const PLATFORM_RULES: PlatformRule[] = [
   {
     id: "instagram",
     label: "Instagram",
-    mark: "◎",
-    tileBg: "linear-gradient(135deg, #f9ce34 0%, #ee2a7b 50%, #6228d7 100%)",
+    icon: "/platforms/instagram.png",
     homeUrl: "https://www.instagram.com",
     region: "global",
     cookiePolicy: "required",
@@ -86,8 +80,7 @@ export const PLATFORM_RULES: PlatformRule[] = [
   {
     id: "bilibili",
     label: "Bilibili",
-    mark: "B",
-    tileBg: "#fb7299",
+    icon: "/platforms/bilibili.png",
     homeUrl: "https://www.bilibili.com",
     region: "cn",
     cookiePolicy: "recommended",
@@ -102,10 +95,42 @@ export const PLATFORM_RULES: PlatformRule[] = [
     ],
   },
   {
+    id: "netease",
+    label: "网易云音乐",
+    icon: "/platforms/netease.png",
+    homeUrl: "https://music.163.com",
+    region: "cn",
+    cookiePolicy: "recommended",
+    cookieHint:
+      "未登录时网易云只下发约 30 秒试听片段，开启浏览器 Cookie 可解锁完整版与 320kbps / 无损（FLAC）",
+    domains: ["music.163.com", "y.music.163.com"],
+    extractorKeys: ["NetEaseMusic", "NeteaseSong", "NeteaseAlbum", "NeteasePlaylist"],
+  },
+  {
+    id: "qqmusic",
+    label: "QQ音乐",
+    icon: "/platforms/qqmusic.png",
+    homeUrl: "https://y.qq.com",
+    region: "cn",
+    cookiePolicy: "required",
+    cookieHint:
+      "QQ音乐单曲几乎都需要登录态，请先在右上角开启已登录 QQ音乐的浏览器 Cookie",
+    domains: ["y.qq.com", "c.y.qq.com", "i.qq.com", "u.qq.com"],
+    extractorKeys: ["QQMusic"],
+  },
+  {
+    id: "qishui",
+    label: "汽水音乐",
+    icon: "/platforms/qishui.png",
+    homeUrl: "https://qishui.douyin.com",
+    region: "cn",
+    cookiePolicy: "none",
+    domains: ["qishui.douyin.com", "music.douyin.com", "qishui.com"],
+  },
+  {
     id: "xiaohongshu",
     label: "小红书",
-    mark: "红",
-    tileBg: "#ff2442",
+    icon: "/platforms/xiaohongshu.png",
     homeUrl: "https://www.xiaohongshu.com",
     region: "cn",
     cookiePolicy: "recommended",
@@ -134,6 +159,12 @@ const EXTRA_CN_DOMAINS = [
   "baidu.com",
   "pearvideo.com",
   "163.com",
+  "douyin.com",
+  "douyinvod.com",
+  "douyinpic.com",
+  "kugou.com",
+  "kuwo.cn",
+  "migu.cn",
 ];
 
 function hostnameMatches(hostname: string, domain: string): boolean {

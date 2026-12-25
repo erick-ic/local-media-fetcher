@@ -1,11 +1,30 @@
 import type { PlatformRegion } from "@/lib/platforms";
 
+/** 资源类型：视频内容 / 纯音频内容（音乐平台） */
+export type MediaKind = "video" | "audio";
+
 export interface ParsedPreset {
   key: string;
   label: string;
   height?: number | null;
   size: string | null;
   available: boolean;
+  /** 音频档位的容器扩展名（原始流，不转码） */
+  ext?: string | null;
+  /** 音频档位码率（kbps） */
+  bitrate?: number | null;
+  /** 该档位属于视频画质还是音频 */
+  kind?: MediaKind;
+}
+
+/**
+ * 解析器直出的音频直链（汽水音乐等 yt-dlp 尚未覆盖的平台）：
+ * 由服务端直接下载 CDN 资源，绕开 yt-dlp 通用抽取器的命名与扩展名猜测。
+ */
+export interface DirectDownload {
+  url: string;
+  filename: string;
+  ext: string;
 }
 
 export interface ParsedMedia {
@@ -21,6 +40,10 @@ export interface ParsedMedia {
   webpageUrl: string;
   normalizedUrl: string;
   presets: ParsedPreset[];
+  /** 该资源是否为纯音频（音乐平台） */
+  audioOnly: boolean;
+  /** 直链下载信息（可选） */
+  directDownload?: DirectDownload | null;
   hint?: string | null;
 }
 

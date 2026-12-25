@@ -3,25 +3,61 @@ import type {
   ChildProcess,
   ChildProcessWithoutNullStreams,
 } from "node:child_process";
-import { rename, rm, unlink } from "node:fs/promises";
+import { open, rename, rmdir, rm, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { NextResponse } from "next/server";
 import {
+  DOWNLOADS_DIR,
   TOOL_ENV,
   errorMessage,
+  installCommandForPlatform,
   isHttpUrl,
   lastMeaningfulLine,
   normalizeCookieSource,
   normalizeNetworkSettings,
   platformErrorHint,
+  sanitizeFileName,
 } from "@/lib/media";
-import { prepareDownloadCommand, resolveFormatArgs } from "@/lib/extractors";
+import {
+  STAGING_DIR,
+  isAudioFormatType,
+  prepareDownloadCommand,
+  resolveFormatArgs,
+} from "@/lib/extractors";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const execFileAsync = promisify(execFile);
+
+const DIRECT_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
+interface DirectTarget {
+  url: string;
+  filename: string;
+  ext: string;
+}
+
+/** 校验解析器给出的直链下载参数，避免任意地址或越权路径写入 */
+function readDirectTarget(value: unknown): DirectTarget | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+
+  const url = typeof raw.url === "string" ? raw.url.trim() : "";
+  const filename = typeof raw.filename === "string" ? raw.filename.trim() : "";
+  const ext = typeof raw.ext === "string" ? raw.ext.trim().toLowerCase() : "";
+
+  if (!isHttpUrl(url)) return null;
+  if (!filename || !ext) return null;
+  if (!/^[a-z0-9]{1,8}$/.test(ext)) return null;
+
+  const base = sanitizeFileName(filename.replace(/\.[a-z0-9]{1,8}$/i, ""));
+  if (!base) return null;
+
+  return { url, filename: `${base}.${ext}`, ext };
+}
 
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => null)) as {
@@ -29,6 +65,7 @@ export async function POST(request: Request) {
     formatType?: unknown;
     browserCookie?: unknown;
     network?: unknown;
+    direct?: unknown;
   } | null;
 
   const url = typeof body?.url === "string" ? body.url.trim() : "";
@@ -49,6 +86,9 @@ export async function POST(request: Request) {
   }
   const cookie = normalizeCookieSource(body?.browserCookie);
   const network = normalizeNetworkSettings(body?.network);
+
+  // 解析器直出音频地址（汽水音乐等）时绕过 yt-dlp，直接下载 CDN 资源
+  const direct = readDirectTarget(body?.direct);
 
   let prepared: { args: string[]; platformId: string | undefined };
   try {
@@ -91,6 +131,7 @@ export async function POST(request: Request) {
       const ffmpegProcess = spawn("ffmpeg", ffmpegArgs, {
         env: TOOL_ENV,
         stdio: "ignore",
+        windowsHide: true,
       });
       mediaChild = ffmpegProcess;
       ffmpegProcess.on("error", () => {
@@ -102,6 +143,66 @@ export async function POST(request: Request) {
         resolve(exitCode === 0);
       });
     });
+
+  /**
+   * 落盘兜底：统一扩展名大小写并校验文件真实存在。
+   *
+   * 网易云等平台返回的 ext 是大写 MP3，macOS 大小写不敏感的 APFS 会把
+   * `x.mp3` 与 `x.MP3` 视为同一个文件；若此时仍走 ExtractAudio 转码，
+   * yt-dlp 会把刚写好的目标当作「原始文件」删除，导致进度 100% 但本地无文件。
+   * 这里在下载结束后统一小写化并做存在性校验，杜绝「幽灵成功」。
+   */
+  const finalizeOutput = async (
+    filePath: string
+  ): Promise<{ ok: true; path: string } | { ok: false; message: string }> => {
+    const parsed = path.parse(filePath);
+    const ext = parsed.ext;
+    let target = filePath;
+
+    // 转码档位先落在暂存目录，这里搬回 ~/Downloads
+    if (target.startsWith(STAGING_DIR + path.sep)) {
+      const destination = path.join(
+        DOWNLOADS_DIR,
+        path.relative(STAGING_DIR, target)
+      );
+      try {
+        await rename(target, destination);
+        target = destination;
+      } catch {
+        // 搬运失败时保留暂存路径继续校验
+      }
+    }
+
+    if (ext && ext !== ext.toLowerCase()) {
+      const lowered = path.join(parsed.dir, `${parsed.name}${ext.toLowerCase()}`);
+      try {
+        await rename(filePath, lowered);
+        target = lowered;
+      } catch {
+        // 重命名失败时保留原路径继续校验
+      }
+    }
+
+    const stats = await stat(target).catch(() => null);
+    if (stats?.isFile()) {
+      if (stats.size <= 0) {
+        return { ok: false, message: "下载结束但生成的文件为空，请重试" };
+      }
+      return { ok: true, path: target };
+    }
+
+    // 兜底：按大小写不敏感的方式在同一目录找回文件
+    const sibling = await findCaseInsensitiveSibling(parsed.dir, parsed.name);
+    if (sibling) {
+      return { ok: true, path: sibling };
+    }
+
+    return {
+      ok: false,
+      message:
+        "下载流程已结束，但未能在 ~/Downloads 找到输出文件，请重试或更换画质档位",
+    };
+  };
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -115,6 +216,99 @@ export async function POST(request: Request) {
           closed = true;
         }
       };
+
+      const complete = (filePath?: string) => {
+        if (closed) return;
+        send({ status: "done", filePath });
+        closed = true;
+        void cleanupStaging();
+        try {
+          controller.close();
+        } catch {
+          // 已关闭
+        }
+      };
+
+      const fail = (message: string) => {
+        if (closed) return;
+        send({ status: "error", message });
+        closed = true;
+        void cleanupStaging();
+        try {
+          controller.close();
+        } catch {
+          // 已关闭
+        }
+      };
+
+      /** 解析器直链下载：直接流式写入 ~/Downloads */
+      const runDirectDownload = async (target: DirectTarget): Promise<string> => {
+        const response = await fetch(target.url, {
+          headers: {
+            "User-Agent": DIRECT_UA,
+            Referer: "https://qishui.douyin.com/",
+          },
+          signal: request.signal,
+        });
+
+        if (!response.ok || !response.body) {
+          throw new Error(`音频直链返回 ${response.status}，请重新复制分享链接`);
+        }
+
+        const totalHeader = Number(response.headers.get("content-length") ?? 0);
+        const total = Number.isFinite(totalHeader) ? totalHeader : 0;
+        const destination = path.join(DOWNLOADS_DIR, target.filename);
+
+        const handle = await open(destination, "w");
+        const reader = response.body.getReader();
+        const startedAt = Date.now();
+        let received = 0;
+        let lastEmit = 0;
+
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+
+            await handle.write(value);
+            received += value.byteLength;
+
+            const now = Date.now();
+            if (now - lastEmit >= 200) {
+              lastEmit = now;
+              const elapsed = Math.max(1, now - startedAt) / 1000;
+              const speed = received / elapsed;
+              send({
+                status: "downloading",
+                progress: total
+                  ? Math.min(100, (received / total) * 100)
+                  : 0,
+                speed: `${(speed / 1024 / 1024).toFixed(2)}MiB/s`,
+                eta:
+                  total && speed > 0
+                    ? formatEta((total - received) / speed)
+                    : "",
+              });
+            }
+          }
+        } finally {
+          await handle.close().catch(() => {});
+        }
+
+        if (received <= 0) {
+          throw new Error("音频直链返回空内容，请重试");
+        }
+
+        return destination;
+      };
+
+      if (direct) {
+        runDirectDownload(direct)
+          .then((filePath) => complete(filePath))
+          .catch((error) => fail(errorMessage(error, "音频下载失败，请重试")));
+        return;
+      }
 
       /**
        * 确保下载完成的视频可被 macOS QuickTime / 访达预览直接打开：
@@ -141,7 +335,7 @@ export async function POST(request: Request) {
               "csv=p=0",
               input,
             ],
-            { env: TOOL_ENV, timeout: 15000 }
+            { env: TOOL_ENV, timeout: 15000, windowsHide: true }
           );
           const [name = "", tag = ""] = stdout.trim().split(",");
           codec = name.trim().toLowerCase();
@@ -248,7 +442,7 @@ export async function POST(request: Request) {
         }
       };
 
-      child = spawn("yt-dlp", args, { env: TOOL_ENV });
+      child = spawn("yt-dlp", args, { env: TOOL_ENV, windowsHide: true });
       child.stdin.end();
 
       let stdoutBuffer = "";
@@ -289,7 +483,7 @@ export async function POST(request: Request) {
           return;
         }
 
-        const destinationMatch = line.match(/\[download\] Destination:\s+(.+)$/);
+        const destinationMatch = line.match(/\[download\]\s+Destination:\s+(.+)$/);
         if (destinationMatch) {
           lastDestination = destinationMatch[1].trim();
           return;
@@ -321,7 +515,7 @@ export async function POST(request: Request) {
           status: "error",
           message:
             error.code === "ENOENT"
-              ? "未找到 yt-dlp，请先执行 brew install yt-dlp ffmpeg"
+              ? `未找到 yt-dlp，请先执行 ${installCommandForPlatform()}`
               : error.message,
         });
         closed = true;
@@ -341,29 +535,31 @@ export async function POST(request: Request) {
           stdoutBuffer = "";
         }
 
-        const complete = (filePath?: string) => {
-          if (closed) return;
-          send({ status: "done", filePath });
-          closed = true;
-          try {
-            controller.close();
-          } catch {
-            // 已关闭
-          }
-        };
-
         if (code === 0) {
           const finalPath =
             mergedPath || audioPath || lastDestination || undefined;
 
-          if (!finalPath || formatType === "mp3") {
-            complete(finalPath);
+          if (!finalPath) {
+            fail("下载结束但未能确认输出文件路径，请重试");
             return;
           }
 
-          // 下载完成后确保 macOS 原生播放器可直接打开
-          void ensureMacPlayable(finalPath)
-            .then((output) => complete(output))
+          void finalizeOutput(finalPath)
+            .then(async (result) => {
+              if (!result.ok) {
+                fail(result.message);
+                return;
+              }
+
+              // 纯音频无需走 macOS 视频兼容转码链路
+              if (isAudioFormatType(formatType)) {
+                complete(result.path);
+                return;
+              }
+
+              const output = await ensureMacPlayable(result.path);
+              complete(output);
+            })
             .catch(() => complete(finalPath));
           return;
         }
@@ -403,4 +599,40 @@ export async function POST(request: Request) {
       "X-Accel-Buffering": "no",
     },
   });
+}
+
+/** 清理暂存目录：仅在目录为空时删除，避免影响并发中的转码任务 */
+async function cleanupStaging(): Promise<void> {
+  await rmdir(STAGING_DIR).catch(() => {});
+}
+
+/** 在同一目录中按大小写不敏感的方式找回目标文件 */
+async function findCaseInsensitiveSibling(
+  dir: string,
+  baseName: string
+): Promise<string | null> {
+  try {
+    const { readdir } = await import("node:fs/promises");
+    const entries = await readdir(dir);
+    const target = baseName.toLowerCase();
+    const hit = entries.find((name) => {
+      const parsed = path.parse(name);
+      return parsed.name.toLowerCase() === target;
+    });
+    return hit ? path.join(dir, hit) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 秒数格式化为 ETA 文本 */
+function formatEta(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  if (minutes > 59) {
+    const hours = Math.floor(minutes / 60);
+    return `${hours}:${String(minutes % 60).padStart(2, "0")}:${String(rest).padStart(2, "0")}`;
+  }
+  return `${minutes}:${String(rest).padStart(2, "0")}`;
 }
