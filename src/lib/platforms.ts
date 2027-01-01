@@ -243,10 +243,13 @@ export function resolvePlatformLabel(
 
 export interface NetworkSettings {
   cnDirect: boolean;
+  /** 可选：国际平台自定义代理地址（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7890） */
+  proxyUrl?: string;
 }
 
 export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
   cnDirect: true,
+  proxyUrl: "",
 };
 
 export const NETWORK_STORAGE_KEY = "lmf-network";
@@ -259,5 +262,56 @@ export function extractUrlFromText(text: string): string | null {
   const match = text.match(/https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/i);
   if (!match) return null;
   return match[0].replace(/[),.;\]}]+$/, "");
+}
+
+/**
+ * 从多行或混合文本中提取全部去重后的 http(s) 链接及去重条数（最多 30 条，防止误贴大文本导致过载）。
+ */
+export function extractUrlsWithStats(
+  text: string,
+  limit = 30
+): { urls: string[]; duplicateCount: number } {
+  const matches = text.match(
+    /https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/gi
+  );
+  if (!matches) return { urls: [], duplicateCount: 0 };
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  let duplicateCount = 0;
+
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[),.;\]}]+$/, "");
+    if (!cleaned) continue;
+    if (seen.has(cleaned)) {
+      duplicateCount += 1;
+      continue;
+    }
+    if (urls.length >= limit) continue;
+    seen.add(cleaned);
+    urls.push(cleaned);
+  }
+  return { urls, duplicateCount };
+}
+
+/**
+ * 从多行或混合文本中提取全部去重后的 http(s) 链接（最多 30 条，防止误贴大文本导致过载）。
+ */
+export function extractAllUrlsFromText(text: string, limit = 30): string[] {
+  return extractUrlsWithStats(text, limit).urls;
+}
+
+/** 判断链接是否明显指向播放列表 / 歌单 / 专辑，便于前端提示可开启合集解析 */
+export function isLikelyPlaylistUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const full = `${parsed.hostname}${parsed.pathname}${parsed.search}${parsed.hash}`.toLowerCase();
+    if (parsed.searchParams.has("list")) return true;
+    if (/\/playlist\b|\/album\b|\/collection\b|\/favlist\b|\/medialist\b/i.test(full)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 

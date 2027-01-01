@@ -11,92 +11,343 @@
 }
 
 :root {
-  /* 默认主题：靛蓝 */
-  --brand: 37 99 235;
-  --brand-strong: 29 78 216;
+  /* Liquid Glass 光学材质参数 */
+  --glass-blur: 24px;
+  --glass-alpha: 0.72;
+  --glass-sat: 175%;
+  --glass-specular: 0.85;
+  --glass-border: rgba(255, 255, 255, calc(var(--glass-specular) * 0.85));
+  --glass-stroke: rgba(15, 23, 42, 0.08);
+  --glass-shadow: 0 8px 30px -12px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --glass-inset: inset 0 1px 0 rgba(255, 255, 255, var(--glass-specular));
+  --glass-bg: rgba(255, 255, 255, var(--glass-alpha));
+  --glass-sub-bg: rgba(248, 250, 252, 0.62);
+
+  /* 默认主题色: Apple System Blue */
+  --accent: #007aff;
+  --accent-light: #1a88ff;
+  --accent-dark: #0062d6;
+  --accent-rgb: 0, 122, 255;
+  --accent-secondary-rgb: 99, 102, 241;
+  --accent-on: #ffffff;
 }
 
-[data-theme="blue"] {
-  --brand: 37 99 235;
-  --brand-strong: 29 78 216;
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --glass-alpha: 0.62;
+  --glass-specular: 0.14;
+  --glass-border: rgba(255, 255, 255, 0.1);
+  --glass-stroke: rgba(255, 255, 255, 0.09);
+  --glass-shadow: 0 12px 36px -14px rgba(0, 0, 0, 0.65), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --glass-inset: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --glass-bg: rgba(18, 22, 33, var(--glass-alpha));
+  --glass-sub-bg: rgba(255, 255, 255, 0.035);
 }
 
-[data-theme="apple"] {
-  --brand: 0 113 227;
-  --brand-strong: 0 91 184;
+html {
+  color-scheme: light;
 }
 
-[data-theme="meta"] {
-  --brand: 8 102 255;
-  --brand-strong: 7 87 217;
+/* 切换明暗模式瞬间禁用过渡动画，避免按钮/胶囊与画布不同步导致的异常闪烁 */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
 }
 
-[data-theme="telegram"] {
-  --brand: 0 119 168;
-  --brand-strong: 0 94 134;
+/* ============================================================
+ * 11 款大厂经典主题色（Light / Dark 双模独立调校）
+ * ============================================================ */
+
+/* 1. ink 极简黑白 (Vercel / Framer) */
+html[data-accent="ink"] {
+  --accent: #18181b;
+  --accent-light: #2e2e34;
+  --accent-dark: #09090b;
+  --accent-rgb: 24, 24, 27;
+  --accent-secondary-rgb: 82, 82, 91;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="ink"] {
+  --accent: #f4f4f5;
+  --accent-light: #ffffff;
+  --accent-dark: #d4d4d8;
+  --accent-rgb: 244, 244, 245;
+  --accent-secondary-rgb: 161, 161, 170;
+  --accent-on: #09090b;
 }
 
-[data-theme="youtube"] {
-  --brand: 217 0 0;
-  --brand-strong: 184 0 0;
+/* 2. apple 经典系统蓝 (Apple HIG, 默认) */
+html[data-accent="apple"] {
+  --accent: #007aff;
+  --accent-light: #1a88ff;
+  --accent-dark: #0062d6;
+  --accent-rgb: 0, 122, 255;
+  --accent-secondary-rgb: 99, 102, 241;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="apple"] {
+  --accent: #0a84ff;
+  --accent-light: #389cff;
+  --accent-dark: #0066d6;
+  --accent-rgb: 10, 132, 255;
+  --accent-secondary-rgb: 116, 127, 224;
+  --accent-on: #ffffff;
 }
 
-[data-theme="netflix"] {
-  --brand: 229 9 20;
-  --brand-strong: 196 8 18;
+/* 3. indigo 线性靛紫 (Linear / Stripe) */
+html[data-accent="indigo"] {
+  --accent: #5e6ad2;
+  --accent-light: #7681de;
+  --accent-dark: #4c57bd;
+  --accent-rgb: 94, 106, 210;
+  --accent-secondary-rgb: 124, 58, 237;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="indigo"] {
+  --accent: #747fe0;
+  --accent-light: #8d97ea;
+  --accent-dark: #5b67cb;
+  --accent-rgb: 116, 127, 224;
+  --accent-secondary-rgb: 139, 92, 246;
+  --accent-on: #ffffff;
 }
 
-[data-theme="instagram"] {
-  --brand: 216 27 96;
-  --brand-strong: 176 21 79;
+/* 4. violet 矢量电光紫 (Figma / Framer) */
+html[data-accent="violet"] {
+  --accent: #7c3aed;
+  --accent-light: #935bf2;
+  --accent-dark: #6624d6;
+  --accent-rgb: 124, 58, 237;
+  --accent-secondary-rgb: 168, 85, 247;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="violet"] {
+  --accent: #8b5cf6;
+  --accent-light: #a47cf9;
+  --accent-dark: #7441e8;
+  --accent-rgb: 139, 92, 246;
+  --accent-secondary-rgb: 192, 132, 252;
+  --accent-on: #ffffff;
 }
 
-[data-theme="spotify"] {
-  --brand: 14 122 53;
-  --brand-strong: 10 92 40;
+/* 5. klein 克莱因深蓝 (Arc / Raycast) */
+html[data-accent="klein"] {
+  --accent: #2563eb;
+  --accent-light: #3f7af0;
+  --accent-dark: #1d4ed8;
+  --accent-rgb: 37, 99, 235;
+  --accent-secondary-rgb: 99, 102, 241;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="klein"] {
+  --accent: #3b82f6;
+  --accent-light: #5c99f9;
+  --accent-dark: #2563eb;
+  --accent-rgb: 59, 130, 246;
+  --accent-secondary-rgb: 129, 140, 248;
+  --accent-on: #ffffff;
 }
 
-[data-theme="whatsapp"] {
-  --brand: 11 107 96;
-  --brand-strong: 7 83 74;
+/* 6. emerald 薄荷碧青 (Supabase / Tailwind) */
+html[data-accent="emerald"] {
+  --accent: #10b981;
+  --accent-light: #27cc96;
+  --accent-dark: #059669;
+  --accent-rgb: 16, 185, 129;
+  --accent-secondary-rgb: 6, 182, 212;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="emerald"] {
+  --accent: #34d399;
+  --accent-light: #5ae0b0;
+  --accent-dark: #10b981;
+  --accent-rgb: 52, 211, 153;
+  --accent-secondary-rgb: 34, 211, 238;
+  --accent-on: #ffffff;
 }
 
-[data-theme="discord"] {
-  --brand: 71 82 196;
-  --brand-strong: 60 69 165;
+/* 7. cyan 赛博青蓝 (Tailwind / Webflow) */
+html[data-accent="cyan"] {
+  --accent: #06b6d4;
+  --accent-light: #1ecce8;
+  --accent-dark: #0891b2;
+  --accent-rgb: 6, 182, 212;
+  --accent-secondary-rgb: 56, 189, 248;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="cyan"] {
+  --accent: #22d3ee;
+  --accent-light: #4ee0f6;
+  --accent-dark: #06b6d4;
+  --accent-rgb: 34, 211, 238;
+  --accent-secondary-rgb: 56, 189, 248;
+  --accent-on: #ffffff;
 }
 
-[data-theme="twitch"] {
-  --brand: 123 47 242;
-  --brand-strong: 100 32 201;
+/* 8. orange 爱马仕暖橙 (Raycast / Blender) */
+html[data-accent="orange"] {
+  --accent: #f97316;
+  --accent-light: #fb8a36;
+  --accent-dark: #ea580c;
+  --accent-rgb: 249, 115, 22;
+  --accent-secondary-rgb: 245, 158, 11;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="orange"] {
+  --accent: #fb923c;
+  --accent-light: #fda962;
+  --accent-dark: #f97316;
+  --accent-rgb: 251, 146, 60;
+  --accent-secondary-rgb: 251, 191, 36;
+  --accent-on: #ffffff;
 }
 
-[data-theme="linkedin"] {
-  --brand: 10 102 194;
-  --brand-strong: 8 78 150;
+/* 9. pink 霓虹洋红 (Figma / Dribbble) */
+html[data-accent="pink"] {
+  --accent: #ec4899;
+  --accent-light: #f268ad;
+  --accent-dark: #db2777;
+  --accent-rgb: 236, 72, 153;
+  --accent-secondary-rgb: 168, 85, 247;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="pink"] {
+  --accent: #f472b6;
+  --accent-light: #f893c8;
+  --accent-dark: #ec4899;
+  --accent-rgb: 244, 114, 182;
+  --accent-secondary-rgb: 192, 132, 252;
+  --accent-on: #ffffff;
 }
 
-[data-theme="reddit"] {
-  --brand: 217 58 0;
-  --brand-strong: 179 47 0;
+/* 10. rose 珊瑚朱红 (Figma Coral / Asana) */
+html[data-accent="rose"] {
+  --accent: #f43f5e;
+  --accent-light: #f7617a;
+  --accent-dark: #e11d48;
+  --accent-rgb: 244, 63, 94;
+  --accent-secondary-rgb: 249, 115, 22;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="rose"] {
+  --accent: #fb7185;
+  --accent-light: #fd92a2;
+  --accent-dark: #f43f5e;
+  --accent-rgb: 251, 113, 133;
+  --accent-secondary-rgb: 251, 146, 60;
+  --accent-on: #ffffff;
 }
 
-[data-theme="x"] {
-  --brand: 15 20 25;
-  --brand-strong: 0 0 0;
+/* 11. slate 冷调岩灰 (macOS Pro / Notion) */
+html[data-accent="slate"] {
+  --accent: #475569;
+  --accent-light: #607087;
+  --accent-dark: #334155;
+  --accent-rgb: 71, 85, 105;
+  --accent-secondary-rgb: 100, 116, 139;
+  --accent-on: #ffffff;
+}
+html[data-theme="dark"][data-accent="slate"] {
+  --accent: #94a3b8;
+  --accent-light: #b0becf;
+  --accent-dark: #64748b;
+  --accent-rgb: 148, 163, 184;
+  --accent-secondary-rgb: 100, 116, 139;
+  --accent-on: #ffffff;
 }
 
-body {
-  background-color: #f5f5f7;
+/* ============================================================
+ * Liquid Glass 核心组件样式
+ * ============================================================ */
+
+/* 1. 立体微凸光学主按钮（background-origin: border-box 消除半透明描边处渐变接缝） */
+.btn-primary {
+  background: linear-gradient(180deg, var(--accent-light) 0%, var(--accent-dark) 100%);
+  background-origin: border-box;
+  color: var(--accent-on);
+  border: none;
+  box-shadow: 0 1px 3px rgba(var(--accent-rgb), 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+html[data-theme="dark"] .btn-primary {
+  box-shadow: 0 2px 10px -2px rgba(var(--accent-rgb), 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+.btn-primary:active:not(:disabled) {
+  filter: brightness(0.98);
+}
+
+/* 2. 列表 / 选项卡选中态（微染色透明玻璃） */
+.sidebar-item-active {
+  background: rgba(var(--accent-rgb), 0.08);
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+html[data-theme="dark"] .sidebar-item-active {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.45);
+  box-shadow: inset 0 1px 0 rgba(var(--accent-rgb), 0.22);
+}
+
+/* 3. 双通道环境光漫反射画布 */
+.apple-canvas {
+  background:
+    radial-gradient(900px circle at 12% 8%, rgba(var(--accent-rgb), 0.11), transparent 55%),
+    radial-gradient(800px circle at 88% 12%, rgba(var(--accent-secondary-rgb), 0.09), transparent 55%),
+    linear-gradient(180deg, #f3f6fb 0%, #eef2f8 100%);
+  background-attachment: fixed;
+}
+html[data-theme="dark"] .apple-canvas {
+  background:
+    radial-gradient(900px circle at 12% 8%, rgba(var(--accent-rgb), 0.13), transparent 55%),
+    radial-gradient(800px circle at 88% 12%, rgba(var(--accent-secondary-rgb), 0.11), transparent 55%),
+    linear-gradient(180deg, #0b0e16 0%, #090b11 100%);
+  background-attachment: fixed;
+}
+
+/* Hero 头部双通道漫反射光晕 */
+.hero-ambient-glow {
+  background:
+    radial-gradient(640px 260px at 38% 0%, rgba(var(--accent-rgb), 0.12), transparent 70%),
+    radial-gradient(640px 260px at 66% 10%, rgba(var(--accent-secondary-rgb), 0.1), transparent 72%);
+}
+html[data-theme="dark"] .hero-ambient-glow {
+  background:
+    radial-gradient(640px 260px at 38% 0%, rgba(var(--accent-rgb), 0.14), transparent 70%),
+    radial-gradient(640px 260px at 66% 10%, rgba(var(--accent-secondary-rgb), 0.12), transparent 72%);
+}
+
+/* Liquid Glass 卡片表面 */
+.glass-card {
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  border: 1px solid var(--glass-stroke);
+  box-shadow: var(--glass-shadow), var(--glass-inset);
+}
+
+.glass-subcard {
+  background: var(--glass-sub-bg);
+  border: 1px solid var(--glass-stroke);
+}
+
+/* 4. 进度条微光渐变 */
+.accent-progress-fill {
+  background: linear-gradient(90deg, var(--accent), var(--accent-light));
+}
+
+/* Switch 开关激活态（沿用三阶光学色阶） */
+.accent-switch-on {
+  background: linear-gradient(180deg, var(--accent-light) 0%, var(--accent-dark) 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
 }
 
 ::selection {
-  background-color: rgb(var(--brand) / 0.16);
-}
-
-/* 浅色主题下保持滚动条轻量 */
-html {
-  color-scheme: light;
+  background-color: rgba(var(--accent-rgb), 0.2);
 }
 
 /* 平台双轨无缝流动跑马灯 */

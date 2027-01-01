@@ -99,6 +99,8 @@ interface RouterTrackOption {
   previewStart?: number;
   previewEnd?: number;
   group_playable_level?: string;
+  lyrics?: string;
+  lrc?: string;
 }
 
 function readTrackOption(payload: unknown): RouterTrackOption | null {
@@ -216,12 +218,17 @@ export async function parseQishuiTrack(rawUrl: string): Promise<QishuiTrack> {
   );
 
   const fileBase = sanitizeFileName(`${title}_${trackId}`);
+  const cover = option.coverURL?.trim() || null;
+  const lyrics =
+    (typeof option.lrc === "string" && option.lrc.trim()) ||
+    (typeof option.lyrics === "string" && option.lyrics.trim()) ||
+    null;
 
   return {
     id: trackId,
     title,
     artist,
-    cover: option.coverURL?.trim() || null,
+    cover,
     durationSeconds,
     audioUrl: option.url,
     ext,
@@ -230,6 +237,10 @@ export async function parseQishuiTrack(rawUrl: string): Promise<QishuiTrack> {
       url: option.url,
       filename: `${fileBase}.${ext}`,
       ext,
+      title,
+      artist,
+      cover,
+      lyrics,
     },
   };
 }

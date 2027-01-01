@@ -5,11 +5,19 @@ import {
   type NetworkSettings,
   type PlatformRegion,
 } from "@/lib/platforms";
+import {
+  clampDownloadSettings,
+  type DownloadSettings,
+  type OrganizeBy,
+} from "@/lib/settings";
 
 export type CookieBrowser = "chrome" | "edge" | "firefox" | "safari";
 
+/** 用户主目录：用于限制自定义下载目录不得越出用户目录 */
+export const HOME_DIR = os.homedir();
+
 /** 下载落盘目录：当前用户的 Downloads 目录（macOS / Windows / Linux 通用） */
-export const DOWNLOADS_DIR = path.join(os.homedir(), "Downloads");
+export const DOWNLOADS_DIR = path.join(HOME_DIR, "Downloads");
 
 /**
  * 构建子进程环境变量：
@@ -68,7 +76,7 @@ export function isHttpUrl(value: string): boolean {
   }
 }
 
-/** 判断路径是否位于 Downloads 内，防止越权打开任意目录（兼容 Windows 大小写不敏感路径） */
+/** 判断路径是否位于允许目录内，防止越权打开任意目录（兼容 Windows 大小写不敏感路径） */
 export function isInsideDownloads(
   target: string,
   downloadsDir: string = DOWNLOADS_DIR,
@@ -86,6 +94,119 @@ export function isInsideDownloads(
     );
   }
   return resolved === base || resolved.startsWith(base + pathApi.sep);
+}
+
+/**
+ * 校验并解析自定义下载根目录：
+ * - 空值回退默认 ~/Downloads
+ * - 支持 `~` 开头展开到用户主目录
+ * - 强制限制在用户主目录内（且禁止直接写主目录根本身），防止误配系统目录或越权写入
+ */
+export function resolveSafeDownloadDir(
+  customDir?: string | null,
+  homeDir: string = HOME_DIR,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const pathApi = platform === "win32" ? path.win32 : path;
+  const defaultDir = pathApi.join(homeDir, "Downloads");
+  const trimmed = typeof customDir === "string" ? customDir.trim() : "";
+  if (!trimmed) return defaultDir;
+
+  let expanded = trimmed;
+  if (trimmed === "~") {
+    return defaultDir;
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    expanded = pathApi.join(homeDir, trimmed.slice(2));
+  }
+
+  const resolved = pathApi.resolve(expanded);
+  const resolvedHome = pathApi.resolve(homeDir);
+
+  if (
+    resolved === resolvedHome ||
+    !isInsideDownloads(resolved, resolvedHome, platform)
+  ) {
+    return defaultDir;
+  }
+
+  return resolved;
+}
+
+/**
+ * 校验目标路径是否位于允许的用户目录范围内（默认 Downloads 或配置目录）
+ */
+export function isInsideAllowedDownloadArea(
+  target: string,
+  customDownloadDir?: string | null,
+  homeDir: string = HOME_DIR,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  const defaultDir =
+    platform === "win32"
+      ? path.win32.join(homeDir, "Downloads")
+      : path.join(homeDir, "Downloads");
+  if (isInsideDownloads(target, defaultDir, platform)) return true;
+
+  const safeCustom = resolveSafeDownloadDir(customDownloadDir, homeDir, platform);
+  if (safeCustom !== defaultDir) {
+    return isInsideDownloads(target, safeCustom, platform);
+  }
+  return false;
+}
+
+/** 根据归档策略计算最终落盘子目录 */
+export function resolveOrganizedDir(options: {
+  baseDir: string;
+  organizeBy: OrganizeBy;
+  isAudio: boolean;
+  platformLabel?: string | null;
+}): string {
+  const { baseDir, organizeBy, isAudio, platformLabel } = options;
+  if (organizeBy === "type") {
+    return path.join(baseDir, isAudio ? "Audio" : "Video");
+  }
+  if (organizeBy === "platform") {
+    const folder = sanitizeFileName(platformLabel || "Other") || "Other";
+    return path.join(baseDir, folder);
+  }
+  return baseDir;
+}
+
+/** 校验并规范化自定义代理地址（仅允许 http / https / socks5 / socks5h） */
+export function normalizeProxyUrl(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === "http:" ||
+      parsed.protocol === "https:" ||
+      parsed.protocol === "socks5:" ||
+      parsed.protocol === "socks5h:"
+    ) {
+      return parsed.toString().replace(/\/$/, "");
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+/** 校验时间戳（如 "30"、"01:20"、"1:02:30"），用于安全构造 --download-sections */
+export function normalizeClipTimestamp(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/^\d{1,5}(?::[0-5]\d){0,2}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return "";
+}
+
+export function normalizeDownloadSettings(value: unknown): DownloadSettings {
+  return clampDownloadSettings(value);
 }
 
 /** 文件名净化：去掉路径分隔符与控制字符，避免越权写入 Downloads 之外的位置 */
@@ -196,16 +317,21 @@ export function normalizeNetworkSettings(value: unknown): NetworkSettings {
       typeof raw.cnDirect === "boolean"
         ? raw.cnDirect
         : DEFAULT_NETWORK_SETTINGS.cnDirect,
+    proxyUrl: normalizeProxyUrl(raw.proxyUrl),
   };
 }
 
-/** 按站点区域自动生成 yt-dlp 代理参数：国内默认强制直连，国际跟随系统代理 */
+/** 按站点区域自动生成 yt-dlp 代理参数：国内默认强制直连，国际优先用自定义代理，否则跟随系统代理 */
 export function buildProxyArgs(
   region: PlatformRegion,
   network: NetworkSettings
 ): string[] {
   if (region === "cn" && network.cnDirect) {
     return ["--proxy", ""];
+  }
+  const customProxy = normalizeProxyUrl(network.proxyUrl);
+  if (customProxy) {
+    return ["--proxy", customProxy];
   }
   return [];
 }

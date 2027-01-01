@@ -4,10 +4,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { NextResponse } from "next/server";
 import {
-  DOWNLOADS_DIR,
   TOOL_ENV,
   errorMessage,
-  isInsideDownloads,
+  isInsideAllowedDownloadArea,
+  resolveSafeDownloadDir,
 } from "@/lib/media";
 
 export const runtime = "nodejs";
@@ -18,13 +18,17 @@ const execFileAsync = promisify(execFile);
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => null)) as {
     filePath?: unknown;
+    downloadDir?: unknown;
   } | null;
 
   const rawPath = typeof body?.filePath === "string" ? body.filePath.trim() : "";
+  const customDownloadDir =
+    typeof body?.downloadDir === "string" ? body.downloadDir.trim() : "";
+  const targetDownloadsDir = resolveSafeDownloadDir(customDownloadDir);
 
-  if (rawPath && !isInsideDownloads(rawPath)) {
+  if (rawPath && !isInsideAllowedDownloadArea(rawPath, customDownloadDir)) {
     return NextResponse.json(
-      { ok: false, message: "仅允许打开 ~/Downloads 目录内的文件" },
+      { ok: false, message: "仅允许打开配置下载目录内的文件" },
       { status: 400 }
     );
   }
@@ -47,7 +51,7 @@ export async function POST(request: Request) {
   try {
     if (process.platform === "win32") {
       // Windows 下 explorer.exe 即使正常打开也常返回退出码 1，仅对真正的启动失败报错
-      const args = rawPath ? [`/select,${rawPath}`] : [DOWNLOADS_DIR];
+      const args = rawPath ? [`/select,${rawPath}`] : [targetDownloadsDir];
       try {
         await execFileAsync("explorer.exe", args, {
           env: TOOL_ENV,
@@ -62,10 +66,10 @@ export async function POST(request: Request) {
         // open -R 在 Finder 中高亮定位具体文件
         await execFileAsync("open", ["-R", rawPath], { env: TOOL_ENV });
       } else {
-        await execFileAsync("open", [DOWNLOADS_DIR], { env: TOOL_ENV });
+        await execFileAsync("open", [targetDownloadsDir], { env: TOOL_ENV });
       }
     } else {
-      const targetDir = rawPath ? path.dirname(rawPath) : DOWNLOADS_DIR;
+      const targetDir = rawPath ? path.dirname(rawPath) : targetDownloadsDir;
       await execFileAsync("xdg-open", [targetDir], { env: TOOL_ENV });
     }
   } catch (error) {

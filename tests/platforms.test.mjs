@@ -25,7 +25,12 @@ function loadTs(relPath, mocks = {}) {
 }
 
 const platforms = loadTs("src/lib/platforms.ts");
-const media = loadTs("src/lib/media.ts", { "@/lib/platforms": platforms });
+const settings = loadTs("src/lib/settings.ts");
+const theme = loadTs("src/lib/theme.ts");
+const media = loadTs("src/lib/media.ts", {
+  "@/lib/platforms": platforms,
+  "@/lib/settings": settings,
+});
 const types = loadTs("src/lib/extractors/types.ts", {
   "@/lib/platforms": platforms,
 });
@@ -36,9 +41,12 @@ const qishui = loadTs("src/lib/extractors/qishui.ts", {
   "@/lib/media": media,
   "@/lib/extractors/types": types,
 });
+const previewRegistry = loadTs("src/lib/preview-registry.ts");
 const extractors = loadTs("src/lib/extractors/index.ts", {
   "@/lib/media": media,
   "@/lib/platforms": platforms,
+  "@/lib/settings": settings,
+  "@/lib/preview-registry": previewRegistry,
   "@/lib/url-normalizer": normalizer,
   "@/lib/extractors/types": types,
   "@/lib/extractors/qishui": qishui,
@@ -447,4 +455,240 @@ test("Windows 跨平台兼容：环境变量、路径校验、浏览器 Cookie �
     "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271"
   );
   assert.ok(dpapiHint && dpapiHint.includes("Firefox"));
+});
+
+test("批量链接提取、合集识别与参数边界保护", () => {
+  const { urls, duplicateCount } = platforms.extractUrlsWithStats(
+    "第一条 https://youtu.be/aaa111\n第二条 https://www.bilibili.com/video/BV1xx411c7mD，重复 https://youtu.be/aaa111"
+  );
+  assert.deepEqual(urls, [
+    "https://youtu.be/aaa111",
+    "https://www.bilibili.com/video/BV1xx411c7mD",
+  ]);
+  assert.equal(duplicateCount, 1);
+
+  assert.equal(
+    platforms.isLikelyPlaylistUrl(
+      "https://www.youtube.com/watch?v=abc&list=PL12345"
+    ),
+    true
+  );
+  assert.equal(
+    platforms.isLikelyPlaylistUrl("https://music.163.com/#/playlist?id=12345"),
+    true
+  );
+  assert.equal(
+    platforms.isLikelyPlaylistUrl("https://www.youtube.com/watch?v=abc"),
+    false
+  );
+
+  // 下载设置边界校验，防止异常并发或非法值影响系统稳定性
+  const clamped = settings.clampDownloadSettings({
+    maxConcurrency: 99,
+    concurrentFragments: 32,
+    rateLimit: "999G",
+    transcodeMode: "invalid",
+    organizeBy: "unknown",
+  });
+  assert.equal(clamped.maxConcurrency, 4);
+  assert.equal(clamped.concurrentFragments, 4);
+  assert.equal(clamped.rateLimit, "");
+  assert.equal(clamped.transcodeMode, "mac-compat");
+  assert.equal(clamped.organizeBy, "flat");
+});
+
+test("自定义下载目录安全边界、归档子目录与自定义代理", () => {
+  const fakeHome = "/Users/alice";
+  // 拒绝越出主目录或直接写主目录根
+  assert.equal(
+    media.resolveSafeDownloadDir("/etc/passwd", fakeHome, "darwin"),
+    "/Users/alice/Downloads"
+  );
+  assert.equal(
+    media.resolveSafeDownloadDir("~", fakeHome, "darwin"),
+    "/Users/alice/Downloads"
+  );
+  assert.equal(
+    media.resolveSafeDownloadDir("~/Movies/Clips", fakeHome, "darwin"),
+    "/Users/alice/Movies/Clips"
+  );
+  assert.equal(
+    media.isInsideAllowedDownloadArea(
+      "/Users/alice/Movies/Clips/test.mp4",
+      "~/Movies/Clips",
+      fakeHome,
+      "darwin"
+    ),
+    true
+  );
+  assert.equal(
+    media.isInsideAllowedDownloadArea(
+      "/etc/hosts",
+      "~/Movies/Clips",
+      fakeHome,
+      "darwin"
+    ),
+    false
+  );
+
+  // 子目录归档
+  assert.equal(
+    media.resolveOrganizedDir({
+      baseDir: "/Users/alice/Downloads",
+      organizeBy: "type",
+      isAudio: true,
+    }),
+    "/Users/alice/Downloads/Audio"
+  );
+  assert.equal(
+    media.resolveOrganizedDir({
+      baseDir: "/Users/alice/Downloads",
+      organizeBy: "platform",
+      isAudio: false,
+      platformLabel: "Bilibili",
+    }),
+    "/Users/alice/Downloads/Bilibili"
+  );
+
+  // 国内直连优先于自定义代理；国际站点使用自定义代理
+  assert.deepEqual(
+    media.buildProxyArgs("cn", {
+      cnDirect: true,
+      proxyUrl: "http://127.0.0.1:7890",
+    }),
+    ["--proxy", ""]
+  );
+  assert.deepEqual(
+    media.buildProxyArgs("global", {
+      cnDirect: true,
+      proxyUrl: "http://127.0.0.1:7890",
+    }),
+    ["--proxy", "http://127.0.0.1:7890"]
+  );
+});
+
+test("字幕提取、片段截取与断点续传/分片并发参数生成", async () => {
+  const subs = extractors.extractSubtitles({
+    subtitles: {
+      en: [{ ext: "vtt" }],
+      "zh-Hans": [{ ext: "vtt" }],
+    },
+    automatic_captions: {
+      ja: [{ ext: "vtt" }],
+      en: [{ ext: "vtt" }],
+    },
+  });
+  assert.equal(subs[0].lang, "zh-Hans");
+  assert.equal(subs[0].auto, false);
+  assert.equal(subs[1].lang, "en");
+  assert.equal(subs[2].lang, "ja");
+  assert.equal(subs[2].auto, true);
+
+  const cmd = await extractors.prepareDownloadCommand({
+    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    formatType: "1080p",
+    formatArgs: extractors.resolveFormatArgs("1080p"),
+    cookie: null,
+    network: { cnDirect: true },
+    downloadSettings: {
+      maxConcurrency: 2,
+      concurrentFragments: 8,
+      rateLimit: "10M",
+      transcodeMode: "remux-only",
+      downloadDir: "",
+      organizeBy: "flat",
+      embedMetadata: true,
+    },
+    clipRange: { start: "00:30", end: "01:15" },
+    subtitle: { mode: "srt", lang: "zh-Hans" },
+  });
+
+  assert.ok(cmd.args.includes("--continue"));
+  assert.equal(cmd.args[cmd.args.indexOf("--concurrent-fragments") + 1], "8");
+  assert.equal(cmd.args[cmd.args.indexOf("--limit-rate") + 1], "10M");
+  assert.equal(
+    cmd.args[cmd.args.indexOf("--download-sections") + 1],
+    "*00:30-01:15"
+  );
+  assert.ok(cmd.args.includes("--write-subs"));
+  assert.equal(cmd.args[cmd.args.indexOf("--sub-langs") + 1], "zh-Hans");
+  assert.equal(cmd.args[cmd.args.indexOf("--convert-subs") + 1], "srt");
+
+  // 纯音频档位同样支持片段截取（且不注入视频专用的 --force-keyframes-at-cuts）
+  const audioClipCmd = await extractors.prepareDownloadCommand({
+    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    formatType: "mp3",
+    formatArgs: extractors.resolveFormatArgs("mp3"),
+    cookie: null,
+    network: { cnDirect: true },
+    clipRange: { start: "10", end: "25" },
+  });
+  assert.equal(
+    audioClipCmd.args[audioClipCmd.args.indexOf("--download-sections") + 1],
+    "*10-25"
+  );
+  assert.ok(!audioClipCmd.args.includes("--force-keyframes-at-cuts"));
+});
+
+test("Liquid Glass 主题预设完整且自定义取色动态计算三阶色阶与反色", () => {
+  assert.equal(theme.THEME_PRESETS.length, 11);
+  assert.equal(theme.DEFAULT_ACCENT, "apple");
+  assert.equal(theme.isAccentId("apple"), true);
+  assert.equal(theme.isAccentId("custom"), true);
+  assert.equal(theme.isAccentId("unknown"), false);
+
+  // 极浅/近白色自动切换深黑文字，鲜艳彩色保持白色文字更协调
+  const bright = theme.computeCustomAccentTokens("#f4f4f5");
+  assert.equal(bright.on, "#09090b");
+  assert.equal(bright.rgb, "244, 244, 245");
+
+  const vibrant = theme.computeCustomAccentTokens("#f472b6");
+  assert.equal(vibrant.on, "#ffffff");
+
+  // 深色自动使用纯白文字
+  const deep = theme.computeCustomAccentTokens("#18181b");
+  assert.equal(deep.on, "#ffffff");
+  assert.equal(deep.rgb, "24, 24, 27");
+});
+
+test("下载前预览流挑选：兼容渐进式 MP4（acodec 未标注）与 DASH 双轨同步", () => {
+  // 场景 1：Instagram / 小红书等渐进式 MP4 未显式标明 acodec
+  const progressive = extractors.registerPlayablePreview(
+    {},
+    [
+      {
+        url: "https://cdn.example.com/reel.mp4",
+        ext: "mp4",
+        height: 1280,
+        vcodec: "avc1",
+        acodec: null,
+      },
+    ],
+    false
+  );
+  assert.ok(progressive && progressive.kind === "video");
+  assert.equal(progressive.audioToken, undefined);
+
+  // 场景 2：B 站 / YouTube DASH 音视频分离流自动配对视频+伴音令牌
+  const dash = extractors.registerPlayablePreview(
+    {},
+    [
+      {
+        url: "https://cdn.example.com/video.mp4",
+        ext: "mp4",
+        height: 720,
+        vcodec: "avc1",
+        acodec: "none",
+      },
+      {
+        url: "https://cdn.example.com/audio.m4a",
+        ext: "m4a",
+        vcodec: "none",
+        acodec: "mp4a",
+        abr: 128,
+      },
+    ],
+    false
+  );
+  assert.ok(dash && dash.kind === "video" && dash.audioToken);
 });

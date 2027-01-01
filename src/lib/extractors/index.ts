@@ -9,7 +9,11 @@ import {
   formatDuration,
   installCommandForPlatform,
   lastMeaningfulLine,
+  normalizeClipTimestamp,
+  normalizeDownloadSettings,
   platformErrorHint,
+  resolveOrganizedDir,
+  resolveSafeDownloadDir,
   type CookieBrowser,
 } from "@/lib/media";
 import {
@@ -18,6 +22,8 @@ import {
   type NetworkSettings,
   type PlatformRegion,
 } from "@/lib/platforms";
+import type { DownloadSettings } from "@/lib/settings";
+import { registerPreviewStream } from "@/lib/preview-registry";
 import { normalizeMediaUrl } from "@/lib/url-normalizer";
 import {
   buildQishuiPresets,
@@ -26,8 +32,13 @@ import {
 } from "@/lib/extractors/qishui";
 import {
   formatBytes,
+  type ClipRange,
+  type MediaEntryItem,
   type ParsedMedia,
   type ParsedPreset,
+  type PreviewMediaInfo,
+  type SubtitleOption,
+  type SubtitlePreference,
 } from "@/lib/extractors/types";
 
 const execFileAsync = promisify(execFile);
@@ -53,6 +64,7 @@ interface YtDlpFragment {
 
 interface YtDlpFormat {
   url?: string | null;
+  protocol?: string | null;
   format_id?: string | null;
   height?: number | null;
   ext?: string | null;
@@ -80,7 +92,10 @@ interface YtDlpInfo {
   extractor_key?: string;
   uploader?: string;
   webpage_url?: string;
+  url?: string;
   formats?: YtDlpFormat[];
+  subtitles?: Record<string, unknown[]> | null;
+  automatic_captions?: Record<string, unknown[]> | null;
   http_headers?: Record<string, string> | null;
   entries?: (YtDlpInfo | null)[] | null;
 }
@@ -534,26 +549,111 @@ export function resolveFormatArgs(value: unknown): string[] | null {
   return null;
 }
 
-const DEFAULT_OUTPUT_TEMPLATE = path.join(
-  DOWNLOADS_DIR,
-  "%(title).80s_%(id)s.%(ext)s"
-);
+/** 常用字幕语言展示名与排序权重 */
+const SUBTITLE_LABELS: Record<string, { label: string; rank: number }> = {
+  "zh-Hans": { label: "简体中文", rank: 1 },
+  "zh-CN": { label: "简体中文", rank: 2 },
+  zh: { label: "中文", rank: 3 },
+  "zh-Hant": { label: "繁体中文", rank: 4 },
+  "zh-TW": { label: "繁体中文", rank: 5 },
+  "zh-HK": { label: "繁体中文 (香港)", rank: 6 },
+  en: { label: "English", rank: 10 },
+  "en-US": { label: "English (US)", rank: 11 },
+  "en-GB": { label: "English (UK)", rank: 12 },
+  ja: { label: "日本語", rank: 20 },
+  ko: { label: "한국어", rank: 21 },
+};
 
-/**
- * 转码暂存目录：需要 ExtractAudio 的档位先落在这里。
- *
- * yt-dlp 的 ExtractAudio 会把「源文件」改名为目标容器后删除源文件；
- * 若源文件路径与 ~/Downloads 中已有文件重名（例如先下载了原始音频 M4A，
- * 再下载转码 MP3），就会被误删。这里用独立暂存目录隔开，最终再搬回 Downloads。
- */
-export const STAGING_DIR = path.join(DOWNLOADS_DIR, ".lmf-staging");
+/** 从 yt-dlp 元数据中提取常用字幕列表（人工字幕优先，其次自动字幕，最多 8 项） */
+export function extractSubtitles(info: YtDlpInfo): SubtitleOption[] {
+  const seen = new Set<string>();
+  const items: (SubtitleOption & { rank: number })[] = [];
 
-/** 按档位选择输出模板：转码走暂存目录，原生流直落 Downloads */
-export function buildOutputTemplate(formatType: string): string {
-  if (formatType === "mp3") {
-    return path.join(STAGING_DIR, "%(title).80s_%(id)s.%(ext)s");
+  const collect = (
+    map: Record<string, unknown[]> | null | undefined,
+    auto: boolean
+  ) => {
+    if (!map || typeof map !== "object") return;
+    for (const [lang, tracks] of Object.entries(map)) {
+      if (!Array.isArray(tracks) || tracks.length === 0) continue;
+      if (!/^[A-Za-z0-9_-]{2,20}$/.test(lang)) continue;
+      if (lang === "live_chat") continue;
+      const lower = lang.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+
+      const known = SUBTITLE_LABELS[lang];
+      const baseRank = known?.rank ?? 50;
+      const label = known
+        ? `${known.label}${auto ? " (自动)" : ""}`
+        : `${lang}${auto ? " (自动)" : ""}`;
+      items.push({
+        lang,
+        label,
+        auto,
+        rank: auto ? baseRank + 100 : baseRank,
+      });
+    }
+  };
+
+  collect(info.subtitles, false);
+  collect(info.automatic_captions, true);
+
+  return items
+    .sort((a, b) => a.rank - b.rank || a.lang.localeCompare(b.lang))
+    .slice(0, 8)
+    .map(({ lang, label, auto }) => ({ lang, label, auto }));
+}
+
+/** 提取合集/分P/播放列表的子条目（最多 50 项，防止大列表拖垮内存） */
+function extractEntries(
+  info: YtDlpInfo,
+  fallbackUrl: string
+): MediaEntryItem[] {
+  if (!Array.isArray(info.entries) || info.entries.length <= 1) return [];
+
+  const result: MediaEntryItem[] = [];
+  for (let i = 0; i < info.entries.length && result.length < 50; i += 1) {
+    const item = info.entries[i];
+    if (!item || typeof item !== "object") continue;
+
+    const entryUrl =
+      (typeof item.webpage_url === "string" && /^https?:\/\//i.test(item.webpage_url)
+        ? item.webpage_url
+        : typeof item.url === "string" && /^https?:\/\//i.test(item.url)
+          ? item.url
+          : null) ?? fallbackUrl;
+
+    const durationSeconds = extractDurationFromMetadata(item, item);
+    const thumb =
+      item.thumbnail ||
+      (Array.isArray(item.thumbnails)
+        ? [...item.thumbnails].reverse().find((t) => t?.url)?.url
+        : undefined) ||
+      null;
+
+    result.push({
+      id: item.id || `entry-${i + 1}`,
+      title: item.title?.trim() || `第 ${i + 1} 项`,
+      url: entryUrl,
+      duration: formatDuration(durationSeconds),
+      durationSeconds,
+      thumbnail: thumb,
+    });
   }
-  return DEFAULT_OUTPUT_TEMPLATE;
+  return result;
+}
+
+/** 按档位选择输出模板：转码走暂存目录，原生流直落目标目录 */
+export function buildOutputTemplate(
+  formatType: string,
+  outputDir: string = DOWNLOADS_DIR,
+  stagingDir: string = path.join(outputDir, ".lmf-staging")
+): string {
+  if (formatType === "mp3") {
+    return path.join(stagingDir, "%(title).80s_%(id)s.%(ext)s");
+  }
+  return path.join(outputDir, "%(title).80s_%(id)s.%(ext)s");
 }
 
 async function runYtDlpJson(args: string[]): Promise<string> {
@@ -566,17 +666,196 @@ async function runYtDlpJson(args: string[]): Promise<string> {
   return result.stdout;
 }
 
+const PREVIEW_AUDIO_MIME: Record<string, string> = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  flac: "audio/flac",
+  wav: "audio/wav",
+  webm: "audio/webm",
+  weba: "audio/webm",
+};
+
+function sanitizePreviewHeaders(
+  raw: Record<string, string> | null | undefined
+): Record<string, string> {
+  if (!raw || typeof raw !== "object") return {};
+  const allowed = new Set(["user-agent", "referer", "cookie", "origin"]);
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (
+      allowed.has(key.toLowerCase()) &&
+      typeof val === "string" &&
+      val.trim() &&
+      !/[\r\n]/.test(key) &&
+      !/[\r\n]/.test(val)
+    ) {
+      out[key] = val.trim();
+    }
+  }
+  return out;
+}
+
+function isDirectPlayableUrl(format: YtDlpFormat): boolean {
+  const url = format.url;
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
+  if (/\.m3u8(?:$|\?)|\.mpd(?:$|\?)/i.test(url)) return false;
+  const proto = (format.protocol ?? "").toLowerCase();
+  if (
+    proto.includes("m3u8") ||
+    proto.includes("dash") ||
+    proto.includes("ism") ||
+    proto.includes("rtmp") ||
+    proto.includes("rtsp")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 从解析出的格式列表中挑选一条浏览器原生可直接播放的流（支持 Range 拖动），
+ * 经由受限的本地代理提供下载前预览与片段试播：
+ * 1. 优先单轨含音视频的 MP4/WebM（兼容 Instagram / 小红书 / TikTok 等未显式标明 acodec 的渐进式 MP4）
+ * 2. 若站点为 DASH 音视频分离（如 B 站 / YouTube），自动配对一条视频流 + 一条音频流供前端同步有声播放
+ */
+export function registerPlayablePreview(
+  primary: YtDlpInfo,
+  formats: YtDlpFormat[],
+  audioOnly: boolean
+): PreviewMediaInfo | null {
+  const directFormats = formats.filter(isDirectPlayableUrl);
+  if (directFormats.length === 0) return null;
+
+  const pickAudioTrack = () => {
+    const audioCandidates = directFormats
+      .filter((f) => {
+        if (f.vcodec && f.vcodec !== "none") return false;
+        const ext = (f.ext ?? "").toLowerCase();
+        return ext in PREVIEW_AUDIO_MIME;
+      })
+      .sort((a, b) => (audioBitrate(b) ?? 0) - (audioBitrate(a) ?? 0));
+    return audioCandidates[0] ?? null;
+  };
+
+  if (audioOnly) {
+    const chosen = pickAudioTrack();
+    if (!chosen?.url) return null;
+    const ext = (chosen.ext ?? "m4a").toLowerCase();
+    const token = registerPreviewStream({
+      url: chosen.url,
+      headers: sanitizePreviewHeaders(chosen.http_headers ?? primary.http_headers),
+      kind: "audio",
+      mimeType: PREVIEW_AUDIO_MIME[ext] || "audio/mp4",
+    });
+    return { token, kind: "audio" };
+  }
+
+  const scoreVideo = (f: YtDlpFormat): number => {
+    let s = 0;
+    const ext = (f.ext ?? "").toLowerCase();
+    const vcodec = (f.vcodec ?? "").toLowerCase();
+    const height = f.height ?? 0;
+    if (ext === "mp4") s += 100;
+    if (vcodec.startsWith("avc1") || vcodec.includes("h264")) s += 50;
+    else if (!vcodec) s += 20;
+    if (height >= 360 && height <= 720) s += 40;
+    else if (height > 720 && height <= 1080) s += 25;
+    else if (height > 0 && height < 360) s += 10;
+    return s;
+  };
+
+  // 1) 优先单轨含音视频的渐进式流（注意：Instagram / 小红书等渐进式 MP4 的 acodec 常为 null/undefined，仅排除明确 "none"）
+  const muxedVideos = directFormats.filter((f) => {
+    const ext = (f.ext ?? "").toLowerCase();
+    if (ext !== "mp4" && ext !== "webm") return false;
+    if (f.vcodec === "none" || f.acodec === "none") return false;
+    const looksLikeVideo =
+      Boolean(f.vcodec) || (typeof f.height === "number" && f.height > 0);
+    return looksLikeVideo;
+  });
+
+  if (muxedVideos.length > 0) {
+    const chosen = [...muxedVideos].sort((a, b) => scoreVideo(b) - scoreVideo(a))[0];
+    if (chosen?.url) {
+      const ext = (chosen.ext ?? "mp4").toLowerCase();
+      const token = registerPreviewStream({
+        url: chosen.url,
+        headers: sanitizePreviewHeaders(chosen.http_headers ?? primary.http_headers),
+        kind: "video",
+        mimeType: ext === "webm" ? "video/webm" : "video/mp4",
+      });
+      return { token, kind: "video" };
+    }
+  }
+
+  // 2) 回退 DASH 音视频分离流（如 B 站 / YouTube）：视频流 + 伴音流双轨同步预览
+  const videoOnlyStreams = directFormats.filter((f) => {
+    const ext = (f.ext ?? "").toLowerCase();
+    if (ext !== "mp4" && ext !== "webm") return false;
+    return Boolean(f.vcodec && f.vcodec !== "none" && f.acodec === "none");
+  });
+
+  if (videoOnlyStreams.length > 0) {
+    const chosenVideo = [...videoOnlyStreams].sort(
+      (a, b) => scoreVideo(b) - scoreVideo(a)
+    )[0];
+    if (chosenVideo?.url) {
+      const vExt = (chosenVideo.ext ?? "mp4").toLowerCase();
+      const videoToken = registerPreviewStream({
+        url: chosenVideo.url,
+        headers: sanitizePreviewHeaders(
+          chosenVideo.http_headers ?? primary.http_headers
+        ),
+        kind: "video",
+        mimeType: vExt === "webm" ? "video/webm" : "video/mp4",
+      });
+
+      const chosenAudio = pickAudioTrack();
+      let audioToken: string | null = null;
+      if (chosenAudio?.url) {
+        const aExt = (chosenAudio.ext ?? "m4a").toLowerCase();
+        audioToken = registerPreviewStream({
+          url: chosenAudio.url,
+          headers: sanitizePreviewHeaders(
+            chosenAudio.http_headers ?? primary.http_headers
+          ),
+          kind: "audio",
+          mimeType: PREVIEW_AUDIO_MIME[aExt] || "audio/mp4",
+        });
+      }
+
+      return { token: videoToken, kind: "video", audioToken };
+    }
+  }
+
+  return null;
+}
+
 /** 统一解析入口：短链规范化 → yt-dlp 平台增强通道 */
 export async function parseMediaLink(options: {
   url: string;
   cookie: CookieBrowser | null;
   network: NetworkSettings;
+  includePlaylist?: boolean;
 }): Promise<ParsedMedia> {
-  const { url, cookie, network } = options;
+  const { url, cookie, network, includePlaylist = false } = options;
 
   // 汽水音乐：yt-dlp 尚无对应 extractor，改走专用解析器 + CDN 直链下载
   if (isQishuiUrl(url.trim())) {
     const track = await parseQishuiTrack(url.trim());
+    const previewToken = registerPreviewStream({
+      url: track.audioUrl,
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+        Referer: "https://qishui.douyin.com/",
+      },
+      kind: "audio",
+      mimeType: PREVIEW_AUDIO_MIME[track.ext] || "audio/mp4",
+    });
     return {
       id: track.id,
       title: track.title,
@@ -592,6 +871,10 @@ export async function parseMediaLink(options: {
       presets: buildQishuiPresets(track),
       audioOnly: true,
       directDownload: track.directDownload,
+      preview: { token: previewToken, kind: "audio" },
+      subtitles: [],
+      entries: [],
+      isPlaylist: false,
       hint: track.previewOnly
         ? "该歌曲受版权限制，实际下载到的可能仅为试听片段"
         : null,
@@ -606,7 +889,9 @@ export async function parseMediaLink(options: {
   const baseArgs = [
     "--dump-single-json",
     "--no-warnings",
-    "--no-playlist",
+    ...(includePlaylist
+      ? ["--flat-playlist", "--playlist-end", "50"]
+      : ["--no-playlist"]),
     ...buildProxyArgs(region, network),
   ];
   if (cookie) baseArgs.push("--cookies-from-browser", cookie);
@@ -643,6 +928,9 @@ export async function parseMediaLink(options: {
     throw new ParseRouteError("无法解析 yt-dlp 返回的元数据", 502);
   }
 
+  const entries = extractEntries(info, normalizedUrl);
+  const isPlaylist = entries.length > 1;
+
   // 多媒体合集 / 轮播帖（如 Instagram Carousel、B 站分 P）的真实时长与格式在 entries[0] 内
   const firstEntry = Array.isArray(info.entries)
     ? info.entries.find(
@@ -653,7 +941,9 @@ export async function parseMediaLink(options: {
     ? {
         ...info,
         ...firstEntry,
-        title: firstEntry.title?.trim() || info.title,
+        title: isPlaylist
+          ? info.title?.trim() || firstEntry.title?.trim()
+          : firstEntry.title?.trim() || info.title,
         uploader: firstEntry.uploader ?? info.uploader,
         webpage_url: info.webpage_url || firstEntry.webpage_url,
       }
@@ -670,7 +960,7 @@ export async function parseMediaLink(options: {
   const formats = primary.formats ?? info.formats ?? [];
   const durationSeconds =
     extractDurationFromMetadata(primary, info) ??
-    (await probeRemoteDuration(primary, region, network)) ??
+    (isPlaylist ? null : await probeRemoteDuration(primary, region, network)) ??
     estimateDurationFromFormats(formats);
 
   const rawExtractor =
@@ -685,6 +975,12 @@ export async function parseMediaLink(options: {
       ? platform.cookieHint
       : null;
 
+  const subtitles = isPlaylist ? [] : extractSubtitles(primary);
+  const audioOnly = isAudioOnlyMedia(formats);
+  const preview = isPlaylist
+    ? null
+    : registerPlayablePreview(primary, formats, audioOnly);
+
   return {
     id: primary.id ?? info.id ?? "",
     title: primary.title?.trim() || info.title?.trim() || "未命名媒体",
@@ -698,8 +994,12 @@ export async function parseMediaLink(options: {
     webpageUrl: primary.webpage_url || info.webpage_url || normalizedUrl,
     normalizedUrl,
     presets: buildPresets(formats, durationSeconds),
-    audioOnly: isAudioOnlyMedia(formats),
+    audioOnly,
     directDownload: null,
+    preview,
+    subtitles,
+    entries,
+    isPlaylist,
     hint,
   };
 }
@@ -730,6 +1030,8 @@ function formatYtDlpParseError(
 export interface PreparedDownloadCommand {
   args: string[];
   platformId: string | undefined;
+  outputDir: string;
+  stagingDir: string;
 }
 
 /** 统一构建下载阶段 yt-dlp 参数 */
@@ -739,27 +1041,99 @@ export async function prepareDownloadCommand(options: {
   formatArgs: string[];
   cookie: CookieBrowser | null;
   network: NetworkSettings;
+  downloadSettings?: DownloadSettings;
+  platformLabel?: string | null;
+  clipRange?: ClipRange | null;
+  subtitle?: SubtitlePreference | null;
 }): Promise<PreparedDownloadCommand> {
-  const { url, formatType, formatArgs, cookie, network } = options;
+  const {
+    url,
+    formatType,
+    formatArgs,
+    cookie,
+    network,
+    platformLabel,
+    clipRange,
+    subtitle,
+  } = options;
+  const settings = normalizeDownloadSettings(options.downloadSettings);
   const normalized = await normalizeMediaUrl(url);
   const { platform, normalizedUrl } = normalized;
   const region = platform?.region ?? detectRegionByUrl(normalizedUrl);
   const proxyArgs = buildProxyArgs(region, network);
 
+  const isAudio = isAudioFormatType(formatType);
+  const baseDir = resolveSafeDownloadDir(settings.downloadDir);
+  const outputDir = resolveOrganizedDir({
+    baseDir,
+    organizeBy: settings.organizeBy,
+    isAudio,
+    platformLabel: platformLabel || platform?.label || null,
+  });
+  const stagingDir = path.join(outputDir, ".lmf-staging");
+
   const args = [
     "--newline",
     "--no-playlist",
     "--progress",
+    "--continue",
+    "--retries",
+    "3",
+    "--fragment-retries",
+    "3",
+    "--concurrent-fragments",
+    String(settings.concurrentFragments),
     ...proxyArgs,
     ...formatArgs,
   ];
+
+  if (settings.rateLimit) {
+    args.push("--limit-rate", settings.rateLimit);
+  }
+
+  // 音频元数据嵌入（不触发有损重编码，零额外体积开销）
+  if (isAudio && settings.embedMetadata) {
+    args.push("--embed-metadata");
+    if (formatType === "mp3") {
+      args.push("--embed-thumbnail", "--convert-thumbnails", "jpg");
+    }
+  }
+
+  // 片段截取（视频与音频均支持）：仅拉取目标区间，避免整段下载
+  if (clipRange) {
+    const start = normalizeClipTimestamp(clipRange.start);
+    const end = normalizeClipTimestamp(clipRange.end);
+    if (start || end) {
+      args.push("--download-sections", `*${start || "0"}-${end || "inf"}`);
+      if (!isAudio) {
+        args.push("--force-keyframes-at-cuts");
+      }
+    }
+  }
+
+  // 视频字幕下载或内嵌
+  if (
+    !isAudio &&
+    subtitle &&
+    subtitle.mode !== "none" &&
+    typeof subtitle.lang === "string" &&
+    /^[A-Za-z0-9_-]{2,20}$/.test(subtitle.lang)
+  ) {
+    args.push("--write-subs", "--write-auto-subs", "--sub-langs", subtitle.lang);
+    if (subtitle.mode === "embed") {
+      args.push("--embed-subs");
+    } else {
+      args.push("--convert-subs", "srt");
+    }
+  }
+
   if (platform?.impersonate) {
     args.push("--impersonate", "chrome");
   }
   if (cookie) {
     args.push("--cookies-from-browser", cookie);
   }
-  args.push("-o", buildOutputTemplate(formatType), normalizedUrl);
+  args.push("-o", buildOutputTemplate(formatType, outputDir, stagingDir), normalizedUrl);
 
-  return { args, platformId: platform?.id };
+  return { args, platformId: platform?.id, outputDir, stagingDir };
 }

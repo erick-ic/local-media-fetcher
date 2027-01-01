@@ -15,6 +15,7 @@ export async function POST(request: Request) {
     url?: unknown;
     browserCookie?: unknown;
     network?: unknown;
+    includePlaylist?: unknown;
   } | null;
 
   const url = typeof body?.url === "string" ? body.url.trim() : "";
@@ -27,9 +28,15 @@ export async function POST(request: Request) {
 
   const cookie = normalizeCookieSource(body?.browserCookie);
   const network = normalizeNetworkSettings(body?.network);
+  const includePlaylist = body?.includePlaylist === true;
 
   try {
-    const media = await parseMediaLink({ url, cookie, network });
+    const media = await parseMediaLink({
+      url,
+      cookie,
+      network,
+      includePlaylist,
+    });
     return NextResponse.json({ ok: true, media });
   } catch (error) {
     if (error instanceof ParseRouteError) {
